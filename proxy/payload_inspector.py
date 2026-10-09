@@ -309,10 +309,15 @@ _model_router = None
 _default_upstream = "https://llm.ai.e-infra.cz/v1"
 
 
-def set_admin_router(router, default_upstream):
-    global _model_router, _default_upstream
+_tlog_fn = lambda msg: print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}", file=sys.stderr, flush=True)
+
+
+def set_admin_router(router, default_upstream, tlog=None):
+    global _model_router, _default_upstream, _tlog_fn
     _model_router = router
     _default_upstream = default_upstream
+    if tlog:
+        _tlog_fn = tlog
 
 
 async def handle_health(request: web.Request) -> web.Response:
@@ -343,7 +348,7 @@ async def handle_health(request: web.Request) -> web.Response:
             "total_rules_count": len(_model_router.rules) if _model_router else 0,
         },
         "db": str(DB_PATH),
-        "rate_limiter": _model_router.default_limiter.get_stats() if _model_router else {},
+        "rate_limiter": _model_router.get_limiter().get_stats() if _model_router else {},
         "limiters_summary": limiters_summary,
         "token_budget": budget_status,
         "model_queue": model_queue,
@@ -399,6 +404,7 @@ async def handle_routes_save(request: web.Request) -> web.Response:
         success = _model_router.save()
         if not success:
             return web.json_response({"error": "Failed to persist routes configuration to disk"}, status=500)
+        _tlog_fn("[telemetry] [ADMIN ACTION] Routing configuration updated and saved via API (/v1/routes)")
         return web.json_response({
             "success": True,
             "message": "Routes updated and saved successfully",
@@ -490,6 +496,7 @@ async def handle_route_reset_cooldown(request: web.Request) -> web.Response:
     if not rule:
         return web.json_response({"error": f"Route '{route_id}' not found"}, status=404)
     _model_router.reset_route_circuit(route_id)
+    _tlog_fn(f"[telemetry] [ADMIN ACTION] Circuit breaker cooldown reset for route '{rule.name}' ({route_id}) via API")
     return web.json_response({
         "success": True,
         "message": f"Circuit breaker for route '{rule.name}' ({route_id}) has been reset.",
@@ -524,6 +531,7 @@ async def handle_raw_log_toggle(request: web.Request) -> web.Response:
         _raw_logging_enabled = not _raw_logging_enabled
 
     file_size = LOGGER_FILE.stat().st_size if LOGGER_FILE.exists() else 0
+    _tlog_fn(f"[telemetry] [ADMIN ACTION] Raw payload inspection toggled to: {'enabled' if _raw_logging_enabled else 'disabled'}")
     return web.json_response({
         "success": True,
         "enabled": _raw_logging_enabled,
@@ -559,6 +567,7 @@ async def handle_raw_log_clear(request: web.Request) -> web.Response:
         if LOGGER_FILE.exists():
             with open(LOGGER_FILE, "w", encoding="utf-8") as f:
                 f.truncate(0)
+        _tlog_fn("[telemetry] [ADMIN ACTION] Raw payload log file cleared via API")
         return web.json_response({"success": True, "message": "Logger file cleared successfully."})
     except Exception as e:
         return web.json_response({"success": False, "error": str(e)}, status=500)

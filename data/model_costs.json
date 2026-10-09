@@ -11,6 +11,12 @@
       "input_cost_per_million": 0.44,
       "output_cost_per_million": 1.32,
       "provider_source": "Deepseek (LiteLLM)"
+    },
+    {
+      "effective_date": "2026-10-08",
+      "input_cost_per_million": 0.3,
+      "output_cost_per_million": 1.2,
+      "provider_source": "Deepseek (LiteLLM)"
     }
   ],
   "deepseek-v4-flash-thinking": [
@@ -39,6 +45,12 @@
       "input_cost_per_million": 1.32,
       "output_cost_per_million": 3.9600000000000004,
       "provider_source": "Openrouter (LiteLLM)"
+    },
+    {
+      "effective_date": "2026-10-08",
+      "input_cost_per_million": 0.20879999999999999,
+      "output_cost_per_million": 0.41759999999999997,
+      "provider_source": "Openrouter (LiteLLM)"
     }
   ],
   "deepseek-v4-pro-thinking": [
@@ -52,6 +64,12 @@
       "effective_date": "2026-08-22",
       "input_cost_per_million": 1.32,
       "output_cost_per_million": 3.9600000000000004,
+      "provider_source": "Openrouter (LiteLLM)"
+    },
+    {
+      "effective_date": "2026-10-08",
+      "input_cost_per_million": 0.20879999999999999,
+      "output_cost_per_million": 0.41759999999999997,
       "provider_source": "Openrouter (LiteLLM)"
     }
   ],
@@ -67,6 +85,12 @@
       "input_cost_per_million": 1.4,
       "output_cost_per_million": 4.4,
       "provider_source": "Dashscope (LiteLLM)"
+    },
+    {
+      "effective_date": "2026-10-08",
+      "input_cost_per_million": 0.15200000000000002,
+      "output_cost_per_million": 12.0,
+      "provider_source": "Openrouter (LiteLLM)"
     }
   ],
   "kimi-k3": [
@@ -95,6 +119,12 @@
       "input_cost_per_million": 0.18,
       "output_cost_per_million": 0.7999999999999999,
       "provider_source": "Openrouter (LiteLLM)"
+    },
+    {
+      "effective_date": "2026-10-08",
+      "input_cost_per_million": 0.037,
+      "output_cost_per_million": 0.16999999999999998,
+      "provider_source": "Openrouter (LiteLLM)"
     }
   ],
   "qwen3.5-122b": [
@@ -109,6 +139,12 @@
       "input_cost_per_million": 0.39999999999999997,
       "output_cost_per_million": 2.0,
       "provider_source": "Openrouter (LiteLLM)"
+    },
+    {
+      "effective_date": "2026-10-08",
+      "input_cost_per_million": 0.26,
+      "output_cost_per_million": 2.08,
+      "provider_source": "Openrouter (LiteLLM)"
     }
   ],
   "qwen3.5-int4": [
@@ -122,6 +158,12 @@
       "effective_date": "2026-08-13",
       "input_cost_per_million": 0.6,
       "output_cost_per_million": 3.5999999999999996,
+      "provider_source": "Openrouter (LiteLLM)"
+    },
+    {
+      "effective_date": "2026-10-08",
+      "input_cost_per_million": 0.44999999999999996,
+      "output_cost_per_million": 3.0,
       "provider_source": "Openrouter (LiteLLM)"
     }
   ],
@@ -165,6 +207,12 @@
       "input_cost_per_million": 0.14,
       "output_cost_per_million": 0.56,
       "provider_source": "Tensormesh (LiteLLM)"
+    },
+    {
+      "effective_date": "2026-10-08",
+      "input_cost_per_million": 0.09,
+      "output_cost_per_million": 0.33999999999999997,
+      "provider_source": "Openrouter (LiteLLM)"
     }
   ],
   "command-a": [
@@ -189,6 +237,12 @@
       "input_cost_per_million": 1.4,
       "output_cost_per_million": 4.4,
       "provider_source": "Z.ai (LiteLLM)"
+    },
+    {
+      "effective_date": "2026-10-08",
+      "input_cost_per_million": 0.98,
+      "output_cost_per_million": 3.08,
+      "provider_source": "Sail (LiteLLM)"
     }
   ],
   "glm-5.3-flash": [
@@ -197,14 +251,12 @@
       "input_cost_per_million": 0.15,
       "output_cost_per_million": 0.5,
       "provider_source": "Z.ai GLM-5.3-Flash reveal (LiteLLM)"
-    }
-  ],
-  "stealth/ox-alpha": [
+    },
     {
-      "effective_date": "2026-08-23",
-      "input_cost_per_million": 0.15,
-      "output_cost_per_million": 0.5,
-      "provider_source": "GLM-5.3-Flash stealth window (LiteLLM zai/glm-5.3-flash)"
+      "effective_date": "2026-10-08",
+      "input_cost_per_million": 0.11,
+      "output_cost_per_million": 0.35,
+      "provider_source": "Sail (LiteLLM)"
     }
   ],
   "qwen3.8-flash-next": [
@@ -221,6 +273,12 @@
       "input_cost_per_million": 0.42,
       "output_cost_per_million": 3.0,
       "provider_source": "Qwen (LiteLLM openrouter/qwen/qwen3.8-27b)"
+    },
+    {
+      "effective_date": "2026-10-08",
+      "input_cost_per_million": 0.44999999999999996,
+      "output_cost_per_million": 3.0,
+      "provider_source": "Nebius (LiteLLM)"
     }
   ],
   "mistral-medium-3.5": [
@@ -231,18 +289,28 @@
       "provider_source": "Mistral AI (LiteLLM)"
     }
   ],
-  "deepseek-thinking": [
+  "deepseek-v4.1-flash": [
     {
-      "effective_date": "2026-07-01",
-      "input_cost_per_million": 0.14,
-      "output_cost_per_million": 0.28,
-      "provider_source": "DeepSeek API (Official)"
-    },
+      "effective_date": "2026-10-08",
+      "input_cost_per_million": 0.15,
+      "output_cost_per_million": 0.6,
+      "provider_source": "Sail (LiteLLM)"
+    }
+  ],
+  "gpt-4o-mini": [
     {
-      "effective_date": "2026-08-13",
-      "input_cost_per_million": 0.25,
-      "output_cost_per_million": 1.75,
-      "provider_source": "Libertai (LiteLLM)"
+      "effective_date": "2026-10-08",
+      "input_cost_per_million": 0.15,
+      "output_cost_per_million": 0.6,
+      "provider_source": "Azure (LiteLLM)"
+    }
+  ],
+  "moonshotai/kimi-k3": [
+    {
+      "effective_date": "2026-10-08",
+      "input_cost_per_million": 2.5,
+      "output_cost_per_million": 12.5,
+      "provider_source": "Sail (LiteLLM)"
     }
   ]
 }

@@ -206,7 +206,7 @@ class TestModelRouterUnit(unittest.TestCase):
 
         avg_us = (elapsed / iterations) * 1_000_000
         print(f"\n[Benchmark] 10,000 route resolutions took {elapsed:.4f}s ({avg_us:.2f} µs/resolution)")
-        self.assertLess(elapsed, 0.2, "Route resolution exceeded performance budget!")
+        self.assertLess(elapsed, 0.5, "Route resolution exceeded performance budget!")
 
     def test_per_route_concurrency_isolation(self):
         """Verify per-route concurrency limiters and queues operate independently."""

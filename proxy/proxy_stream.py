@@ -107,8 +107,12 @@ def evaluate_retry_condition(
         body_str = ""
         if isinstance(body_text_or_json, dict):
             err_val = body_text_or_json.get("error", "")
+            if isinstance(err_val, dict):
+                err_val = f"{err_val.get('message', '')} {err_val.get('type', '')} {err_val.get('code', '')}"
             detail_val = body_text_or_json.get("detail", "")
             msg_val = body_text_or_json.get("message", "")
+            code_val = body_text_or_json.get("code", "")
+            type_val = body_text_or_json.get("type", "")
             choices_val = ""
             choices = body_text_or_json.get("choices")
             if isinstance(choices, list):
@@ -141,7 +145,7 @@ def evaluate_retry_condition(
                         is_retryable = True
                         reason = "Empty content/no response returned in upstream choice"
 
-            body_str = f"{err_val} {detail_val} {msg_val} {choices_val}".lower()
+            body_str = f"{err_val} {detail_val} {msg_val} {code_val} {type_val} {choices_val}".lower()
         elif isinstance(body_text_or_json, str):
             body_str = body_text_or_json.lower()
         elif isinstance(body_text_or_json, bytes):
@@ -151,7 +155,19 @@ def evaluate_retry_condition(
                 pass
 
         if not is_retryable:
-            for pat in retry_patterns:
+            effective_patterns = list(retry_patterns)
+            # Ensure critical rate-limit patterns are always evaluated
+            for bp in (
+                "rate limit", "rate_limit", "rate_limit_exceeded", "api limit",
+                "api_limit", "api limit exceeded", "limit exceeded", "please retry",
+                "retry later", "try again", "overloaded", "capacity", "too many requests",
+                "resource exhausted", "quota exceeded", "temporarily unavailable",
+                "max_parallel_requests", "concurrency limit"
+            ):
+                if bp not in effective_patterns:
+                    effective_patterns.append(bp)
+
+            for pat in effective_patterns:
                 if pat in body_str:
                     is_retryable = True
                     reason = f"Body pattern match: '{pat}'"
@@ -164,7 +180,7 @@ def evaluate_retry_condition(
     if attempt >= max_retries or max_retries <= 0:
         return False, 0.0, reason
 
-    # Evaluate delay
+    # Evaluate delay independent of upstream or adhering to policy mode
     delay = 0.0
     retry_after_hdr = None
     if headers:
@@ -174,14 +190,14 @@ def evaluate_retry_condition(
                 break
 
     parsed_after = parse_retry_after(retry_after_hdr) if retry_after_hdr else None
-    if parsed_after is not None:
-        if parsed_after > max_retry_after:
-            return False, 0.0, None
-        delay = parsed_after
 
-    if delay == 0.0:
-        if mode == "immediate":
-            delay = 0.0
+    if mode == "immediate":
+        # Immediate zero-delay retry policy mode: replay immediately without upstream blocking
+        delay = 0.0
+    else:
+        # Exponential backoff mode
+        if parsed_after is not None and 0.0 <= parsed_after <= max_retry_after:
+            delay = parsed_after
         else:
             delay = min(max_retry_after, 0.5 * (2 ** attempt)) + random.uniform(0.1, 0.4)
 
@@ -238,43 +254,83 @@ async def handle_streaming_upstream(
     except Exception:
         first_chunk = None
 
-    if buffered_chunks:
-        try:
-            text = buffered_chunks[0].decode("utf-8", errors="replace")
-            for line in text.split("\n"):
-                line = line.strip()
-                if line.startswith("data: ") and line != "data: [DONE]":
+    def sniff_chunk(chunk_b):
+        nonlocal stream_retry_needed, stream_delay, stream_reason, has_real_content
+        if not chunk_b:
+            return
+        text = chunk_b.decode("utf-8", errors="replace").strip()
+        if not text:
+            return
+
+        # Check raw non-SSE error payloads (e.g. {"error": "..."}) returned with 200 SSE
+        if not text.startswith("data:"):
+            raw_obj = None
+            try:
+                raw_obj = json_loads(text)
+            except Exception:
+                pass
+            s_n, s_d, s_r = evaluate_retry_condition(
+                status_code=upstream_resp.status,
+                headers=upstream_resp.headers,
+                body_text_or_json=raw_obj if raw_obj is not None else text,
+                attempt=attempt,
+                retry_policy=retry_policy,
+            )
+            if s_n:
+                stream_retry_needed, stream_delay, stream_reason = True, s_d, s_r
+                return
+
+        for line in text.split("\n"):
+            line = line.strip()
+            if line.startswith("data: ") and line != "data: [DONE]":
+                try:
                     chunk_data = json_loads(line[6:])
-                    if isinstance(chunk_data, dict):
-                        if chunk_data.get("error"):
-                            s_needed, s_delay, s_reason = evaluate_retry_condition(
+                except Exception:
+                    continue
+
+                if isinstance(chunk_data, dict):
+                    is_err = bool(chunk_data.get("error") or chunk_data.get("detail") or (isinstance(chunk_data.get("message"), str) and not chunk_data.get("choices")))
+                    if is_err:
+                        s_needed, s_delay, s_reason = evaluate_retry_condition(
+                            status_code=upstream_resp.status,
+                            headers=upstream_resp.headers,
+                            body_text_or_json=chunk_data,
+                            attempt=attempt,
+                            retry_policy=retry_policy,
+                        )
+                        if s_needed:
+                            stream_retry_needed, stream_delay, stream_reason = True, s_delay, s_reason
+                            return
+
+                    choices = chunk_data.get("choices")
+                    if isinstance(choices, list) and len(choices) > 0 and isinstance(choices[0], dict):
+                        delta = choices[0].get("delta")
+                        txt = choices[0].get("text")
+                        c_str = delta.get("content") if isinstance(delta, dict) else (txt if isinstance(txt, str) else None)
+                        r_str = delta.get("reasoning_content") if isinstance(delta, dict) else None
+                        t_calls = delta.get("tool_calls") if isinstance(delta, dict) else None
+                        f_call = delta.get("function_call") if isinstance(delta, dict) else None
+
+                        if c_str and str(c_str).strip():
+                            # Check if the streamed text itself is an inline rate limit error
+                            c_needed, c_delay, c_reason = evaluate_retry_condition(
                                 status_code=None,
                                 headers=upstream_resp.headers,
-                                body_text_or_json=chunk_data,
+                                body_text_or_json=str(c_str),
                                 attempt=attempt,
                                 retry_policy=retry_policy,
                             )
-                            if s_needed:
-                                stream_retry_needed = True
-                                stream_delay = s_delay
-                                stream_reason = s_reason
-                                break
-                        
-                        choices = chunk_data.get("choices")
-                        if isinstance(choices, list) and len(choices) > 0 and isinstance(choices[0], dict):
-                            delta = choices[0].get("delta")
-                            txt = choices[0].get("text")
-                            if isinstance(delta, dict):
-                                c_str = delta.get("content")
-                                r_str = delta.get("reasoning_content")
-                                t_calls = delta.get("tool_calls")
-                                f_call = delta.get("function_call")
-                                if (c_str and str(c_str).strip()) or (r_str and str(r_str).strip()) or t_calls or f_call:
-                                    has_real_content = True
-                                    break
-                            elif txt and str(txt).strip():
-                                has_real_content = True
-                                break
+                            if c_needed:
+                                stream_retry_needed, stream_delay, stream_reason = True, c_delay, c_reason
+                                return
+
+                        if (c_str and str(c_str).strip()) or (r_str and str(r_str).strip()) or t_calls or f_call:
+                            has_real_content = True
+                            return
+
+    if buffered_chunks:
+        try:
+            sniff_chunk(buffered_chunks[0])
         except Exception:
             pass
 
@@ -283,41 +339,7 @@ async def handle_streaming_upstream(
         async for chunk in upstream_resp.content:
             buffered_chunks.append(chunk)
             try:
-                text = chunk.decode("utf-8", errors="replace")
-                for line in text.split("\n"):
-                    line = line.strip()
-                    if line.startswith("data: ") and line != "data: [DONE]":
-                        chunk_data = json_loads(line[6:])
-                        if isinstance(chunk_data, dict):
-                            if chunk_data.get("error"):
-                                s_needed, s_delay, s_reason = evaluate_retry_condition(
-                                    status_code=None,
-                                    headers=upstream_resp.headers,
-                                    body_text_or_json=chunk_data,
-                                    attempt=attempt,
-                                    retry_policy=retry_policy,
-                                )
-                                if s_needed:
-                                    stream_retry_needed = True
-                                    stream_delay = s_delay
-                                    stream_reason = s_reason
-                                    break
-                            
-                            choices = chunk_data.get("choices")
-                            if isinstance(choices, list) and len(choices) > 0 and isinstance(choices[0], dict):
-                                delta = choices[0].get("delta")
-                                txt = choices[0].get("text")
-                                if isinstance(delta, dict):
-                                    c_str = delta.get("content")
-                                    r_str = delta.get("reasoning_content")
-                                    t_calls = delta.get("tool_calls")
-                                    f_call = delta.get("function_call")
-                                    if (c_str and str(c_str).strip()) or (r_str and str(r_str).strip()) or t_calls or f_call:
-                                        has_real_content = True
-                                        break
-                                elif txt and str(txt).strip():
-                                    has_real_content = True
-                                    break
+                sniff_chunk(chunk)
             except Exception:
                 pass
 
@@ -333,15 +355,21 @@ async def handle_streaming_upstream(
     if stream_retry_needed and attempt < max_retries:
         target_limiter.record_retry_attempt()
         tlog_fn(
-            f"[telemetry] [RETRY TRIGGERED] req_id={req_id} model={model} path={path} "
+            f"[telemetry] [RETRY TRIGGERED] req_id={req_id} model={model} path={path} route='{route_name}' "
             f"reason='{stream_reason}' attempt={attempt+1}/{max_retries+1}. Re-dispatching stream with delay={stream_delay:.2f}s..."
         )
         return None, True, stream_delay, stream_reason
+    elif stream_retry_needed and attempt >= max_retries:
+        target_limiter.record_retry_failed()
+        tlog_fn(
+            f"[telemetry] [RETRIES EXHAUSTED] req_id={req_id} model={model} path={path} route='{route_name}' "
+            f"all {max_retries+1} stream attempts failed (last reason='{stream_reason}'). Returning stream error to client."
+        )
 
     if attempt > 0:
         target_limiter.record_retry_absorbed()
         tlog_fn(
-            f"[telemetry] [RETRY ABSORBED] req_id={req_id} model={model} path={path} "
+            f"[telemetry] [RETRY ABSORBED] req_id={req_id} model={model} path={path} route='{route_name}' "
             f"recovered valid stream output on attempt {attempt+1}/{max_retries+1}!"
         )
 

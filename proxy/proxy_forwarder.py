@@ -4,6 +4,7 @@ Inference request lifecycle, non-streaming execution, concurrency gating, and si
 Part of the LLM Telemetry Proxy.
 """
 
+import os
 import sys
 import time
 import json
@@ -155,6 +156,7 @@ async def handle_proxy(request: web.Request) -> web.StreamResponse:
 
     admit_route, admit_limiter, admit_already_acquired = await _model_router.select_admission_route(route_candidates)
     if not admit_route:
+        _tlog_fn(f"[telemetry] [CAPACITY REJECTED] req_id={req_id} model={model} path={path} - all candidate routes at max concurrency capacity or queue limits")
         return web.json_response({
             "error": {
                 "message": f"No available route capacity for model '{model}'.",
@@ -193,7 +195,7 @@ async def handle_proxy(request: web.Request) -> web.StreamResponse:
             attempted_route_ids.add(route_res.route_id)
             has_more_candidates = any(r.route_id not in attempted_route_ids for r in route_candidates)
 
-            resolved_base = UPSTREAM if (route_res.is_default and UPSTREAM != DEFAULT_UPSTREAM) else route_res.upstream_url
+            resolved_base = UPSTREAM if (route_res.is_default and (not route_res.upstream_url or route_res.upstream_url == DEFAULT_UPSTREAM) and UPSTREAM != DEFAULT_UPSTREAM) else (route_res.upstream_url or UPSTREAM)
             upstream_url = build_upstream_url(resolved_base, path)
 
             is_einfra = ("e-infra.cz" in resolved_base.lower()) or (resolved_base.strip() == DEFAULT_UPSTREAM.strip())
@@ -225,7 +227,8 @@ async def handle_proxy(request: web.Request) -> web.StreamResponse:
                     retry_policy["max_retries"] = _retry_429_max
 
             max_retries = int(retry_policy.get("max_retries", 0)) if retry_policy.get("enabled", True) else 0
-            _tlog_fn(f"[telemetry] [REQ START] req_id={req_id} model={model} path={path} is_stream={is_stream_req} max_retries={max_retries} max_rpm={route_res.max_rpm} route='{route_name}' upstream='{upstream_url}'")
+            if os.environ.get("PROXY_LOG_ALL_REQUESTS", "0").lower() in ("1", "true", "yes"):
+                _tlog_fn(f"[telemetry] [REQ START] req_id={req_id} model={model} path={path} is_stream={is_stream_req} max_retries={max_retries} max_rpm={route_res.max_rpm} route='{route_name}' upstream='{upstream_url}'")
 
             attempt = 0
             active_upstream_url = upstream_url
@@ -309,33 +312,46 @@ async def handle_proxy(request: web.Request) -> web.StreamResponse:
                                     reason=b_reason,
                                 )
 
-                                if is_quota:
+                                if is_quota and has_more_candidates:
                                     target_limiter.record_retry_failed()
                                     _model_router.mark_route_quota_exhaustion(route_res.route_id, reason=q_reason)
-                                    _tlog_fn(f"[telemetry] [CIRCUIT TRIPPED - QUOTA] req_id={req_id} route='{route_name}' hard quota limit reached: '{q_reason}'. Initiating 30m cooldown.")
-                                    if has_more_candidates:
-                                        cascade_to_next = True
-                                        cascade_reason = q_reason
-                                        break
+                                    _tlog_fn(f"[telemetry] [CIRCUIT TRIPPED - QUOTA] req_id={req_id} model={model} route='{route_name}' upstream='{active_upstream_url}' hard quota limit reached: '{q_reason}'. Initiating 30m cooldown. Cascading to next candidate route...")
+                                    cascade_to_next = True
+                                    cascade_reason = q_reason
+                                    break
+                                elif is_quota:
+                                    target_limiter.record_retry_failed()
+                                    _model_router.mark_route_quota_exhaustion(route_res.route_id, reason=q_reason)
+                                    _tlog_fn(f"[telemetry] [CIRCUIT TRIPPED - QUOTA] req_id={req_id} model={model} route='{route_name}' upstream='{active_upstream_url}' hard quota limit reached: '{q_reason}'. All candidate routes exhausted. Returning HTTP {status_code} to downstream consumer.")
                                 elif b_needed and attempt < max_retries:
                                     target_limiter.record_retry_attempt()
-                                    _tlog_fn(f"[telemetry] [RETRY TRIGGERED] req_id={req_id} model={model} path={path} reason='{b_reason}' attempt={attempt+1}/{max_retries+1}. Re-dispatching with delay={b_delay:.2f}s...")
+                                    _tlog_fn(f"[telemetry] [RETRY TRIGGERED] req_id={req_id} model={model} path={path} route='{route_name}' upstream='{active_upstream_url}' attempt={attempt+1}/{max_retries+1} status={status_code} reason='{b_reason}'. Decision: Re-dispatching with delay={b_delay:.2f}s (mode={retry_policy.get('mode', 'immediate')}).")
                                     retry_needed, retry_delay, retry_reason = True, b_delay, b_reason
+                                elif b_reason and attempt >= max_retries and has_more_candidates:
+                                    target_limiter.record_retry_failed()
+                                    _model_router.mark_route_outage_failure(route_res.route_id, reason=b_reason)
+                                    _tlog_fn(f"[telemetry] [ROUTE FAILOVER] req_id={req_id} model={model} route='{route_name}' exhausted all {max_retries+1} attempts ({b_reason}). Cascading to next candidate route...")
+                                    cascade_to_next = True
+                                    cascade_reason = b_reason
+                                    break
                                 elif b_reason and attempt >= max_retries:
                                     target_limiter.record_retry_failed()
                                     _model_router.mark_route_outage_failure(route_res.route_id, reason=b_reason)
-                                    if has_more_candidates:
-                                        cascade_to_next = True
-                                        cascade_reason = b_reason
-                                        break
+                                    _tlog_fn(f"[telemetry] [RETRIES EXHAUSTED] req_id={req_id} model={model} path={path} route='{route_name}' upstream='{active_upstream_url}' all {max_retries+1} attempts failed (last status={status_code}, reason='{b_reason}'). Decision: Returning HTTP {status_code} to downstream consumer.")
+                                elif attempt == 0 and status_code and status_code >= 400:
+                                    err_snippet = str(resp_data.get("error", {}).get("message") if isinstance(resp_data, dict) and isinstance(resp_data.get("error"), dict) else (resp_data or status_code))[:140]
+                                    _tlog_fn(f"[telemetry] [FAILED ATTEMPT] req_id={req_id} model={model} path={path} route='{route_name}' status={status_code} error='{err_snippet}'. Decision: Non-retryable error, returning to caller.")
                                 else:
+                                    pass
+
+                                if not retry_needed and not cascade_to_next:
                                     if attempt > 0:
                                         if status_code and 200 <= status_code < 300:
                                             target_limiter.record_retry_absorbed()
-                                            _tlog_fn(f"[telemetry] [RETRY ABSORBED] req_id={req_id} model={model} path={path} recovered valid response on attempt {attempt+1}/{max_retries+1}!")
+                                            _tlog_fn(f"[telemetry] [RETRY ABSORBED] req_id={req_id} model={model} path={path} route='{route_name}' recovered valid response on attempt {attempt+1}/{max_retries+1} (status={status_code})!")
                                         else:
                                             target_limiter.record_retry_failed()
-                                            _tlog_fn(f"[telemetry] [RETRY FAILED] req_id={req_id} model={model} path={path} failed on attempt {attempt+1}/{max_retries+1} (status={status_code})")
+                                            _tlog_fn(f"[telemetry] [RETRY FAILED] req_id={req_id} model={model} path={path} route='{route_name}' failed on attempt {attempt+1}/{max_retries+1} (status={status_code})")
 
                                     resp_headers = {k: v for k, v in upstream_resp.headers.items() if k.lower() not in ("content-length", "content-encoding", "transfer-encoding")}
                                     resp_headers["X-Proxy-Retries-Attempted"] = str(attempt)
@@ -443,15 +459,17 @@ async def handle_proxy(request: web.Request) -> web.StreamResponse:
                             retry_needed = True
                             retry_delay = 0.0 if str(retry_policy.get("mode", "immediate")).lower() == "immediate" else (min(float(retry_policy.get("max_retry_after_seconds", 10.0)), 0.5 * (2 ** attempt)) + random.uniform(0.1, 0.4))
                             retry_reason = f"Upstream {'timeout' if is_timeout else 'disconnect/no response'}: {net_err_msg}"
-                            _tlog_fn(f"[telemetry] [RETRY TRIGGERED] req_id={req_id} model={model} path={path} reason='{retry_reason}' attempt={attempt+1}/{max_retries+1}. Re-dispatching with delay={retry_delay:.2f}s...")
+                            _tlog_fn(f"[telemetry] [RETRY TRIGGERED] req_id={req_id} model={model} path={path} route='{route_name}' upstream='{active_upstream_url}' reason='{retry_reason}' attempt={attempt+1}/{max_retries+1}. Re-dispatching with delay={retry_delay:.2f}s...")
                         else:
                             _model_router.mark_route_outage_failure(route_res.route_id, reason=net_err_msg)
                             if has_more_candidates:
                                 target_limiter.record_retry_failed()
+                                _tlog_fn(f"[telemetry] [ROUTE FAILOVER] req_id={req_id} model={model} route='{route_name}' connection failure: '{net_err_msg}'. Cascading to next candidate route...")
                                 cascade_to_next = True
                                 cascade_reason = net_err_msg
                                 break
                             else:
+                                _tlog_fn(f"[telemetry] [UPSTREAM FAILURE] req_id={req_id} model={model} path={path} route='{route_name}' upstream='{active_upstream_url}' connection failure: '{net_err_msg}' (all retries exhausted). Raising error.")
                                 raise
                     finally:
                         if owns_session and not req_session.closed:
@@ -493,6 +511,7 @@ async def handle_proxy(request: web.Request) -> web.StreamResponse:
                 break
 
         exhausted_err = f"all_routes_exhausted: All candidate routes exhausted without response (last route: {route_name})"
+        _tlog_fn(f"[telemetry] [ALL ROUTES EXHAUSTED] req_id={req_id} model={model} path={path} - all {cascade_count+1} candidate routes exhausted. Returning HTTP {status_code or 502} to caller.")
         _log_forward_failure(
             model, path, method, call_type, input_tokens, output_tokens, reasoning_tokens,
             ttfb_ms, t_start, status_code or 502, exhausted_err, route_name,
@@ -507,6 +526,7 @@ async def handle_proxy(request: web.Request) -> web.StreamResponse:
     except asyncio.TimeoutError as to_err:
         to_msg = str(to_err).strip()
         error = f"upstream_first_byte_timeout: {to_msg}" if "first-byte" in to_msg.lower() else (f"upstream_timeout: {to_msg}" if to_msg else f"upstream_timeout: limit {total_timeout}s exceeded")
+        _tlog_fn(f"[telemetry] [UPSTREAM TIMEOUT] req_id={req_id} model={model} path={path} route='{route_name}' error='{error}'. Returning HTTP 504.")
         _log_forward_failure(model, path, method, call_type, input_tokens, output_tokens, reasoning_tokens,
                              ttfb_ms, t_start, 504, error, route_name, active_upstream_url if 'active_upstream_url' in locals() else upstream_url,
                              server_running, server_tok_s, server_model, req_id, request.headers, payload, is_stream_req, req_seq, request.remote, logged)
@@ -524,6 +544,7 @@ async def handle_proxy(request: web.Request) -> web.StreamResponse:
             _model_router.release_route_canary(current_res.route_id)
         cancel_detail = str(cancel_err).strip() or "Client disconnected / request aborted"
         error = f"client_cancelled: {cancel_detail}"
+        _tlog_fn(f"[telemetry] [CLIENT DISCONNECTED] req_id={req_id} model={model} path={path} route='{route_name}': {cancel_detail}")
         _log_forward_failure(model, path, method, call_type, input_tokens, output_tokens, reasoning_tokens,
                              ttfb_ms, t_start, 499, error, route_name, active_upstream_url if 'active_upstream_url' in locals() else upstream_url,
                              server_running, server_tok_s, server_model, req_id, request.headers, payload, is_stream_req, req_seq, request.remote, logged)
@@ -534,6 +555,7 @@ async def handle_proxy(request: web.Request) -> web.StreamResponse:
         detail = str(e).strip() or type(e).__name__
         error = (f"upstream_network_error: {detail}" if is_net else f"proxy_internal_error: {detail}")[:200]
         err_type = "upstream_network_error" if is_net else "proxy_internal_error"
+        _tlog_fn(f"[telemetry] [PROXY ERROR] req_id={req_id} model={model} path={path} route='{route_name}' error='{error}'. Returning HTTP 502.")
         _log_forward_failure(model, path, method, call_type, input_tokens, output_tokens, reasoning_tokens,
                              ttfb_ms, t_start, status_code or 502, error, route_name, active_upstream_url if 'active_upstream_url' in locals() else upstream_url,
                              server_running, server_tok_s, server_model, req_id, request.headers, payload, is_stream_req, req_seq, request.remote, logged)
@@ -564,7 +586,7 @@ async def _simple_forward(request, path, method):
 
     try:
         for route_idx, route_res in enumerate(route_sequence):
-            resolved_base = UPSTREAM if (route_res.is_default and UPSTREAM != DEFAULT_UPSTREAM) else route_res.upstream_url
+            resolved_base = UPSTREAM if (route_res.is_default and (not route_res.upstream_url or route_res.upstream_url == DEFAULT_UPSTREAM) and UPSTREAM != DEFAULT_UPSTREAM) else (route_res.upstream_url or UPSTREAM)
             upstream_url = build_upstream_url(resolved_base, path)
             last_upstream_url = upstream_url
             headers = apply_upstream_api_key(dict(raw_headers), route_res.api_key)
@@ -618,7 +640,7 @@ async def _simple_forward(request, path, method):
 
                             if sniff_needed and attempt < max_retries:
                                 target_limiter.record_retry_attempt()
-                                print(f"[telemetry] Upstream rate limit in _simple_forward on {path} ({sniff_reason}, attempt {attempt+1}/{max_retries+1}). Re-dispatching with delay={sniff_delay:.2f}s...", file=sys.stderr)
+                                _tlog_fn(f"[telemetry] [RETRY TRIGGERED] _simple_forward on {path} route='{route_res.route_name}' ({sniff_reason}, attempt {attempt+1}/{max_retries+1}). Re-dispatching with delay={sniff_delay:.2f}s...")
                                 retry_needed, retry_delay, retry_reason = True, sniff_delay, sniff_reason
                             elif sniff_reason and attempt >= max_retries and route_idx < len(route_sequence) - 1:
                                 target_limiter.record_retry_failed()
@@ -629,8 +651,12 @@ async def _simple_forward(request, path, method):
                                 if attempt > 0:
                                     if status_code and 200 <= status_code < 300:
                                         target_limiter.record_retry_absorbed()
+                                        _tlog_fn(f"[telemetry] [RETRY ABSORBED] _simple_forward on {path} route='{route_res.route_name}' recovered on attempt {attempt+1}/{max_retries+1}!")
                                     else:
                                         target_limiter.record_retry_failed()
+                                        _tlog_fn(f"[telemetry] [RETRY FAILED] _simple_forward on {path} route='{route_res.route_name}' failed on attempt {attempt+1}/{max_retries+1} (status={status_code})")
+                                elif status_code and status_code >= 400:
+                                    _tlog_fn(f"[telemetry] [FAILED ATTEMPT] _simple_forward on {path} route='{route_res.route_name}' status={status_code}")
 
                                 t_total = (time.monotonic() - t_start) * 1000
                                 if status_code and (status_code < 200 or status_code >= 300):
@@ -658,7 +684,7 @@ async def _simple_forward(request, path, method):
                             retry_needed = True
                             retry_delay = 0.0 if str(retry_policy.get("mode", "immediate")).lower() == "immediate" else (0.5 * (2 ** attempt) + random.uniform(0.05, 0.2))
                             retry_reason = f"Upstream connection failure: {type(net_err).__name__}"
-                            print(f"[telemetry] Upstream connection dropped in _simple_forward on {path} ({retry_reason}, attempt {attempt+1}/{max_retries+1}). Re-dispatching with delay={retry_delay:.2f}s...", file=sys.stderr)
+                            _tlog_fn(f"[telemetry] [RETRY TRIGGERED] _simple_forward on {path} route='{route_res.route_name}' connection failure: '{retry_reason}' (attempt {attempt+1}/{max_retries+1}). Re-dispatching with delay={retry_delay:.2f}s...")
                         elif route_idx < len(route_sequence) - 1:
                             target_limiter.record_retry_failed()
                             cascade_to_next = True
@@ -680,7 +706,7 @@ async def _simple_forward(request, path, method):
 
             if cascade_to_next:
                 next_route_name = route_sequence[route_idx + 1].route_name
-                print(f"[telemetry] [_simple_forward FAILOVER] route='{route_res.route_name}' exhausted retries ({cascade_reason}). Cascading to next priority route: '{next_route_name}'", file=sys.stderr)
+                _tlog_fn(f"[telemetry] [ROUTE FAILOVER] _simple_forward route='{route_res.route_name}' exhausted retries ({cascade_reason}). Cascading to next priority route: '{next_route_name}'")
                 continue
             else:
                 break

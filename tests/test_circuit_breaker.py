@@ -31,6 +31,7 @@ from proxy.model_router import (
     DEFAULT_CIRCUIT_BREAKER,
 )
 from proxy.proxy_forwarder import handle_proxy, set_forwarder_globals
+import proxy.proxy_forwarder as proxy_forwarder
 import proxy.telemetry_db as telemetry_db
 
 
@@ -108,7 +109,7 @@ class TestCircuitBreakerUnit(unittest.TestCase):
         self.assertFalse(self.rule.is_available_for_admission())
 
         # Wait for cooldown expiration
-        time.sleep(0.06)
+        time.sleep(0.08)
 
         # Now transitions to HALF_OPEN
         self.assertEqual(self.rule.get_circuit_state(), "HALF_OPEN")
@@ -122,7 +123,7 @@ class TestCircuitBreakerUnit(unittest.TestCase):
     def test_canary_success_restores_closed(self):
         """Canary success resets circuit to CLOSED and clears failures."""
         self.rule.mark_cooldown(seconds=0.01, reason="Test")
-        time.sleep(0.02)
+        time.sleep(0.03)
         self.assertEqual(self.rule.get_circuit_state(), "HALF_OPEN")
         self.rule._canary_in_flight = True
 
@@ -276,6 +277,10 @@ class TestCircuitBreakerIntegration(AioHTTPTestCase):
         )
         self.router.rules = [self.r1, self.r2]
 
+        self.orig_forwarder_router = proxy_forwarder._model_router
+        self.orig_forwarder_upstream = proxy_forwarder.UPSTREAM
+        self.orig_retry_max = proxy_forwarder._retry_429_max
+
         set_forwarder_globals(
             router=self.router,
             upstream=f"http://{self.server2.host}:{self.server2.port}/v1",
@@ -287,6 +292,13 @@ class TestCircuitBreakerIntegration(AioHTTPTestCase):
         await super().setUpAsync()
 
     async def tearDownAsync(self):
+        set_forwarder_globals(
+            router=self.orig_forwarder_router,
+            upstream=self.orig_forwarder_upstream,
+            session_key="upstream_session",
+            retry_max=self.orig_retry_max,
+            tlog=lambda msg: None,
+        )
         await self.server1.close()
         await self.server2.close()
         await super().tearDownAsync()

@@ -137,7 +137,7 @@ SLOT_COOLDOWN_MS = int(os.environ.get("CONCURRENCY_SLOT_COOLDOWN_MS", 50))
 RETRY_429_MAX = int(os.environ.get("RETRY_429_MAX", 3))
 UPSTREAM_SESSION_KEY = web.AppKey("upstream_session", aiohttp.ClientSession) if hasattr(web, "AppKey") else "upstream_session"
 
-_concurrency_limiter = _model_router_inst.default_limiter
+_concurrency_limiter = _model_router_inst.get_limiter()
 _concurrency_limiter.max_concurrent = MAX_CONCURRENT
 _concurrency_limiter.slot_cooldown_seconds = SLOT_COOLDOWN_MS / 1000.0
 _upstream_semaphore = _concurrency_limiter
@@ -149,7 +149,8 @@ def _tlog(msg: str):
 
 
 # Initialize submodules with shared references
-payload_inspector.set_admin_router(_model_router_inst, DEFAULT_UPSTREAM)
+_model_router_inst.set_tlog(_tlog)
+payload_inspector.set_admin_router(_model_router_inst, DEFAULT_UPSTREAM, _tlog)
 proxy_forwarder.set_forwarder_globals(_model_router_inst, DEFAULT_UPSTREAM, UPSTREAM_SESSION_KEY, RETRY_429_MAX, _tlog)
 
 
@@ -276,7 +277,8 @@ def main():
     _token_budget.db_path = p_db
     _token_budget._load_state()
 
-    payload_inspector.set_admin_router(curr_router, proxy_forwarder.UPSTREAM)
+    curr_router.set_tlog(_tlog)
+    payload_inspector.set_admin_router(curr_router, proxy_forwarder.UPSTREAM, _tlog)
     proxy_forwarder.set_forwarder_globals(curr_router, proxy_forwarder.UPSTREAM, UPSTREAM_SESSION_KEY, RETRY_429_MAX, _tlog)
 
     try:
@@ -394,6 +396,21 @@ class _ProxyModule(ModuleType):
     @RETRY_429_MAX.setter
     def RETRY_429_MAX(self, val):
         proxy_forwarder._retry_429_max = int(val)
+
+    @property
+    def _concurrency_limiter(self):
+        if proxy_forwarder._model_router:
+            return proxy_forwarder._model_router.get_limiter()
+        return _concurrency_limiter
+
+    @_concurrency_limiter.setter
+    def _concurrency_limiter(self, val):
+        global _concurrency_limiter
+        _concurrency_limiter = val
+        if proxy_forwarder._model_router:
+            proxy_forwarder._model_router.default_limiter = val
+            if proxy_forwarder._model_router.default_rule:
+                proxy_forwarder._model_router.default_rule.limiter = val
 
     @property
     def SLOT_COOLDOWN_MS(self):

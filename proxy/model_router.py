@@ -51,8 +51,10 @@ DEFAULT_RETRY_POLICY: Dict[str, Any] = {
     "retry_on_status": [429, 502, 503, 504, 529],
     "retry_on_body_patterns": [
         "rate limit", "rate_limit", "rate_limit_exceeded",
-        "try again", "overloaded", "capacity", "too many requests",
-        "resource exhausted", "quota exceeded", "temporarily unavailable",
+        "api limit", "api_limit", "api limit exceeded", "limit exceeded",
+        "please retry", "retry later", "try again", "overloaded", "capacity",
+        "too many requests", "resource exhausted", "quota exceeded", "temporarily unavailable",
+        "max_parallel_requests", "concurrency limit",
         "no response was returned", "no response returned", "sorry, no response",
         "server disconnected", "connection closed", "empty response"
     ],
@@ -91,9 +93,13 @@ def normalize_retry_policy(policy: Optional[Dict[str, Any]]) -> Dict[str, Any]:
             merged["retry_on_status"] = [429, 502, 503, 504, 529]
 
     if not isinstance(merged.get("retry_on_body_patterns"), list):
-        merged["retry_on_body_patterns"] = DEFAULT_RETRY_POLICY["retry_on_body_patterns"]
+        merged["retry_on_body_patterns"] = list(DEFAULT_RETRY_POLICY["retry_on_body_patterns"])
     else:
-        merged["retry_on_body_patterns"] = [str(p) for p in merged["retry_on_body_patterns"] if str(p).strip()]
+        user_pats = [str(p).strip().lower() for p in merged["retry_on_body_patterns"] if str(p).strip()]
+        for dp in DEFAULT_RETRY_POLICY["retry_on_body_patterns"]:
+            if dp.lower() not in user_pats:
+                user_pats.append(dp.lower())
+        merged["retry_on_body_patterns"] = user_pats
 
     try:
         merged["max_retry_after_seconds"] = max(0.0, float(merged.get("max_retry_after_seconds", 10.0)))
@@ -590,10 +596,14 @@ class ModelRouteRule:
         self._cooldown_reason: Optional[str] = None
         self._consecutive_failures: int = 0
         self._canary_in_flight: bool = False
+        self._tlog_fn: Optional[Any] = None
 
         self._compiled: Optional[re.Pattern] = None
         self._compiled_exclude: Optional[re.Pattern] = None
         self._compile_regex()
+
+    def set_tlog(self, fn: Optional[Any]):
+        self._tlog_fn = fn
 
     def get_circuit_state(self) -> str:
         """Evaluate circuit breaker state with automatic transition from OPEN to HALF_OPEN upon cooldown expiration."""
@@ -603,6 +613,8 @@ class ModelRouteRule:
             if time.monotonic() >= self._cooldown_until:
                 self._circuit_state = "HALF_OPEN"
                 self._canary_in_flight = False
+                if getattr(self, "_tlog_fn", None):
+                    self._tlog_fn(f"[telemetry] [CIRCUIT STATE CHANGE] route='{self.name}' ({self.id}) cooldown expired. State: OPEN -> HALF_OPEN (admitting canary probe).")
         return self._circuit_state
 
     def is_available_for_admission(self) -> bool:
@@ -624,12 +636,15 @@ class ModelRouteRule:
 
     def mark_success(self):
         """Reset failures and restore circuit to healthy CLOSED state."""
+        was_half = (self._circuit_state == "HALF_OPEN")
         self._consecutive_failures = 0
         self._circuit_state = "CLOSED"
         self._cooldown_until = 0.0
         self._current_cooldown_duration = 0.0
         self._cooldown_reason = None
         self._canary_in_flight = False
+        if was_half and getattr(self, "_tlog_fn", None):
+            self._tlog_fn(f"[telemetry] [CIRCUIT RESTORED] route='{self.name}' ({self.id}) canary probe succeeded! State: HALF_OPEN -> CLOSED (healthy).")
 
     def mark_quota_exhaustion(self, reason: str = "Quota Exceeded"):
         """Instant circuit breaker trip for hard quota limit (default 30m / 1800s)."""
@@ -641,6 +656,8 @@ class ModelRouteRule:
         self._cooldown_until = time.monotonic() + cooldown
         self._cooldown_reason = reason or "Hard quota limit exceeded"
         self._canary_in_flight = False
+        if getattr(self, "_tlog_fn", None):
+            self._tlog_fn(f"[telemetry] [CIRCUIT TRIPPED - QUOTA] route='{self.name}' ({self.id}) hard quota limit reached: '{self._cooldown_reason}'. Cooldown={cooldown:.0f}s. State -> OPEN.")
 
     def mark_outage_failure(self, reason: str = "Upstream failure"):
         """Record outage failure (502/503/timeout/disconnect), tripping after threshold (default 3) or backing off if canary fails."""
@@ -659,6 +676,8 @@ class ModelRouteRule:
             self._cooldown_until = time.monotonic() + cooldown
             self._cooldown_reason = f"Canary probe failed: {reason}"
             self._canary_in_flight = False
+            if getattr(self, "_tlog_fn", None):
+                self._tlog_fn(f"[telemetry] [CIRCUIT TRIPPED - CANARY FAILED] route='{self.name}' ({self.id}) canary probe failed: '{reason}'. Cooldown={cooldown:.0f}s. State -> OPEN.")
         else:
             threshold = int(self.circuit_breaker.get("consecutive_failures_threshold", 3))
             if self._consecutive_failures >= threshold:
@@ -668,6 +687,8 @@ class ModelRouteRule:
                 self._cooldown_until = time.monotonic() + cooldown
                 self._cooldown_reason = reason or f"{self._consecutive_failures} consecutive outage failures"
                 self._canary_in_flight = False
+                if getattr(self, "_tlog_fn", None):
+                    self._tlog_fn(f"[telemetry] [CIRCUIT TRIPPED - OUTAGE] route='{self.name}' ({self.id}) reached {self._consecutive_failures} consecutive failures: '{reason}'. Cooldown={cooldown:.0f}s. State -> OPEN.")
 
     def mark_failure(self, reason: str = "", cooldown_seconds: float = 60.0):
         self.mark_outage_failure(reason=reason)
@@ -776,8 +797,9 @@ class ModelRouter:
     Thread-safe, microsecond-latency model router and per-upstream concurrency limiter.
     """
 
-    def __init__(self, config_path: Optional[Any] = None):
+    def __init__(self, config_path: Optional[Any] = None, tlog_fn: Optional[Any] = None):
         self.config_path = Path(config_path) if config_path else None
+        self._tlog_fn: Optional[Any] = tlog_fn
         self.routing_strategy = "priority"
         self._rr_counter = 0
         self.default_upstream_url = DEFAULT_UPSTREAM_URL
@@ -816,8 +838,18 @@ class ModelRouter:
         )
         self.rules: List[ModelRouteRule] = [self.default_rule]
 
+        if self._tlog_fn:
+            self.set_tlog(self._tlog_fn)
+
         if self.config_path and self.config_path.exists():
             self.load()
+
+    def set_tlog(self, fn: Optional[Any]):
+        self._tlog_fn = fn
+        for rule in self.rules:
+            rule.set_tlog(fn)
+        if self.default_rule:
+            self.default_rule.set_tlog(fn)
 
     def load(self, path: Optional[Any] = None) -> bool:
         target_path = Path(path) if path else self.config_path
@@ -914,6 +946,12 @@ class ModelRouter:
 
             loaded_rules.sort(key=lambda x: x.priority, reverse=True)
             self.rules = loaded_rules
+            for rule in self.rules:
+                rule.set_tlog(self._tlog_fn)
+            if self.default_rule:
+                self.default_rule.set_tlog(self._tlog_fn)
+            if getattr(self, "_tlog_fn", None):
+                self._tlog_fn(f"[telemetry] [CONFIG RELOAD] Routes loaded from {target_path.name}: {len(self.rules)} rules active, default route='{self.default_name}' ({self.default_upstream_url})")
             return True
         except Exception as e:
             print(f"[ModelRouter] Error loading configuration from {target_path}: {e}", file=sys.stderr)
@@ -1197,6 +1235,17 @@ class ModelRouter:
         rule = self.get_rule(route_id)
         if rule:
             rule.reset_circuit()
+            if getattr(self, "_tlog_fn", None):
+                self._tlog_fn(f"[telemetry] [CIRCUIT RESET] route='{rule.name}' ({route_id}) circuit manually reset to CLOSED.")
+
+    def reset_all_circuits(self):
+        """Manually reset all circuit breakers."""
+        for rule in self.rules:
+            rule.reset_circuit()
+        if self.default_rule:
+            self.default_rule.reset_circuit()
+        if getattr(self, "_tlog_fn", None):
+            self._tlog_fn("[telemetry] [CIRCUITS RESET] All route circuit breakers reset to CLOSED.")
 
     def release_route_canary(self, route_id: Optional[str]):
         """Release canary in-flight flag without changing circuit state."""
@@ -1434,4 +1483,10 @@ class ModelRouter:
 
         new_custom_rules.sort(key=lambda x: x.priority, reverse=True)
         self.rules = new_custom_rules
+        for rule in self.rules:
+            rule.set_tlog(self._tlog_fn)
+        if self.default_rule:
+            self.default_rule.set_tlog(self._tlog_fn)
+        if getattr(self, "_tlog_fn", None):
+            self._tlog_fn(f"[telemetry] [CONFIG CHANGE] Routes updated: {len(self.rules)} custom rules, default='{self.default_name}' ({self.default_upstream_url})")
 

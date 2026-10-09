@@ -42,6 +42,9 @@ class TestRateLimitAbsorptionE2E(AioHTTPTestCase):
         self.open_stream_calls = 0
         self.body_rate_limit_calls = 0
         self.institutional_calls = 0
+        self.api_limit_retry_calls = 0
+        self.api_limit_stream_calls = 0
+        self.api_limit_delta_calls = 0
 
         # Create Mock Upstream App
         mock_app = web.Application()
@@ -94,6 +97,21 @@ class TestRateLimitAbsorptionE2E(AioHTTPTestCase):
                         "mode": "immediate",
                         "retry_on_status": [429, 503],
                         "retry_on_body_patterns": ["rate limit reached", "capacity full"],
+                        "max_retry_after_seconds": 2.0
+                    }
+                },
+                {
+                    "id": "api_limit_provider",
+                    "name": "API Limit Provider",
+                    "pattern": r"^api-limit/.*",
+                    "upstream_url": f"http://127.0.0.1:{self.mock_server.port}/v1",
+                    "priority": 95,
+                    "max_concurrent": 4,
+                    "retry_policy": {
+                        "enabled": True,
+                        "max_retries": 3,
+                        "mode": "immediate",
+                        "retry_on_status": [429, 503],
                         "max_retry_after_seconds": 2.0
                     }
                 }
@@ -230,6 +248,13 @@ class TestRateLimitAbsorptionE2E(AioHTTPTestCase):
                 "usage": {"prompt_tokens": 5, "completion_tokens": 5}
             })
 
+        # 3. Clean Pass Provider (Immediate HTTP 200 on Attempt 0)
+        if model.startswith("clean/"):
+            return web.json_response({
+                "choices": [{"message": {"content": "Clean pass success"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+            })
+
         # 4. Institutional Provider (Strict No-Retry)
         if model.startswith("institutional/"):
             self.institutional_calls += 1
@@ -248,6 +273,55 @@ class TestRateLimitAbsorptionE2E(AioHTTPTestCase):
             return web.json_response({
                 "error": {"message": "Service unavailable", "type": "server_error"}
             }, status=503)
+
+        # 7. API Limit Provider ("API limit exceeded, please retry" with Retry-After: 1800 and SSE streams)
+        if model.startswith("api-limit/"):
+            if model == "api-limit/retry-test":
+                self.api_limit_retry_calls += 1
+                if self.api_limit_retry_calls == 1:
+                    return web.json_response({
+                        "error": {"message": "API limit exceeded, please retry"}
+                    }, status=429, headers={"Retry-After": "1800"})
+                return web.json_response({
+                    "choices": [{"message": {"content": "Operation completed successfully!"}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 6}
+                })
+            elif model == "api-limit/stream-test":
+                self.api_limit_stream_calls += 1
+                if self.api_limit_stream_calls == 1:
+                    response = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream"})
+                    await response.prepare(request)
+                    err_chunk = json.dumps({"error": "API limit exceeded, please retry"})
+                    await response.write(f"data: {err_chunk}\n\n".encode("utf-8"))
+                    await response.write_eof()
+                    return response
+                else:
+                    response = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream"})
+                    await response.prepare(request)
+                    c1 = json.dumps({"choices": [{"delta": {"content": "Streamed after "}}]})
+                    c2 = json.dumps({"choices": [{"delta": {"content": "API limit absorption!"}}]})
+                    await response.write(f"data: {c1}\n\n".encode("utf-8"))
+                    await response.write(f"data: {c2}\n\n".encode("utf-8"))
+                    await response.write(b"data: [DONE]\n\n")
+                    await response.write_eof()
+                    return response
+            elif model == "api-limit/inline-delta-test":
+                self.api_limit_delta_calls += 1
+                if self.api_limit_delta_calls == 1:
+                    response = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream"})
+                    await response.prepare(request)
+                    err_delta = json.dumps({"choices": [{"delta": {"content": "API limit exceeded, please retry"}}]})
+                    await response.write(f"data: {err_delta}\n\n".encode("utf-8"))
+                    await response.write_eof()
+                    return response
+                else:
+                    response = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream"})
+                    await response.prepare(request)
+                    c1 = json.dumps({"choices": [{"delta": {"content": "Stream recovered!"}}]})
+                    await response.write(f"data: {c1}\n\n".encode("utf-8"))
+                    await response.write(b"data: [DONE]\n\n")
+                    await response.write_eof()
+                    return response
 
         return web.json_response({"choices": [{"message": {"content": "Default ok"}}]})
 
@@ -408,6 +482,51 @@ class TestRateLimitAbsorptionE2E(AioHTTPTestCase):
         body = await resp.json()
         self.assertIn("Persistent 503 error", body["error"]["message"])
 
+    async def test_api_limit_exceeded_with_large_retry_after_absorbed_and_replayed(self):
+        """Verify that 429 'API limit exceeded, please retry' with Retry-After: 1800 is not dropped, but retried and absorbed."""
+        payload = {
+            "model": "api-limit/retry-test",
+            "messages": [{"role": "user", "content": "Test API limit"}]
+        }
+        resp = await self.client.post("/v1/chat/completions", json=payload)
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.headers.get("X-Proxy-Retries-Attempted"), "1")
+        self.assertEqual(resp.headers.get("X-Proxy-Rate-Limit-Absorbed"), "1")
+        data = await resp.json()
+        self.assertIn("Operation completed successfully!", data["choices"][0]["message"]["content"])
+        self.assertEqual(self.api_limit_retry_calls, 2)
+
+    async def test_api_limit_exceeded_streaming_error_chunk_absorbed(self):
+        """Verify that streaming SSE error chunk with 'API limit exceeded, please retry' is intercepted and replayed."""
+        payload = {
+            "model": "api-limit/stream-test",
+            "messages": [{"role": "user", "content": "Test streaming API limit"}],
+            "stream": True
+        }
+        resp = await self.client.post("/v1/chat/completions", json=payload)
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.headers.get("X-Proxy-Retries-Attempted"), "1")
+        self.assertEqual(resp.headers.get("X-Proxy-Rate-Limit-Absorbed"), "1")
+        content = await resp.text()
+        self.assertIn("Streamed after ", content)
+        self.assertIn("API limit absorption!", content)
+        self.assertEqual(self.api_limit_stream_calls, 2)
+
+    async def test_api_limit_exceeded_inline_delta_absorbed(self):
+        """Verify that streaming SSE chunk where delta content contains 'API limit exceeded, please retry' is intercepted and replayed."""
+        payload = {
+            "model": "api-limit/inline-delta-test",
+            "messages": [{"role": "user", "content": "Test inline delta error"}],
+            "stream": True
+        }
+        resp = await self.client.post("/v1/chat/completions", json=payload)
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.headers.get("X-Proxy-Retries-Attempted"), "1")
+        self.assertEqual(resp.headers.get("X-Proxy-Rate-Limit-Absorbed"), "1")
+        content = await resp.text()
+        self.assertIn("Stream recovered!", content)
+        self.assertEqual(self.api_limit_delta_calls, 2)
+
     def test_evaluate_retry_condition_does_not_flag_400_with_unread_body(self):
         """evaluate_retry_condition must return False for HTTP 400 when body_text_or_json is None."""
         from proxy.proxy_stream import evaluate_retry_condition
@@ -439,6 +558,95 @@ class TestRateLimitAbsorptionE2E(AioHTTPTestCase):
         self.assertIsNotNone(resp)
         self.assertEqual(resp.status, 500)
         self.assertEqual(resp.headers.get("Access-Control-Allow-Origin"), "*")
+
+
+    async def test_successful_pass_produces_no_console_logs(self):
+        """Clean 200 pass on attempt 0 emits zero console logs."""
+        captured_logs = []
+        import proxy.proxy_forwarder as fwd
+        old_tlog = fwd._tlog_fn
+        fwd._tlog_fn = lambda msg: captured_logs.append(msg)
+        try:
+            payload = {
+                "model": "clean/strict-pass",
+                "messages": [{"role": "user", "content": "Clean success"}]
+            }
+            resp = await self.client.post("/v1/chat/completions", json=payload)
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(len(captured_logs), 0, f"Expected 0 logs for successful pass, got: {captured_logs}")
+        finally:
+            fwd._tlog_fn = old_tlog
+
+    async def test_failed_and_retry_attempts_logged_transparently(self):
+        """Rate limit retry and recovery are logged with full transparency."""
+        captured_logs = []
+        import proxy.proxy_forwarder as fwd
+        old_tlog = fwd._tlog_fn
+        fwd._tlog_fn = lambda msg: captured_logs.append(msg)
+        try:
+            payload = {
+                "model": "open-free/fast-retry-model",
+                "messages": [{"role": "user", "content": "Trigger 429 retry"}]
+            }
+            resp = await self.client.post("/v1/chat/completions", json=payload)
+            self.assertEqual(resp.status, 200)
+            
+            # Verify transparent retry logging
+            retry_triggered = [l for l in captured_logs if "[RETRY TRIGGERED]" in l]
+            retry_absorbed = [l for l in captured_logs if "[RETRY ABSORBED]" in l]
+            self.assertTrue(len(retry_triggered) >= 1, "Expected [RETRY TRIGGERED] in console log")
+            self.assertTrue(len(retry_absorbed) >= 1, "Expected [RETRY ABSORBED] in console log")
+            self.assertIn("status=429", retry_triggered[0])
+            self.assertIn("Decision: Re-dispatching", retry_triggered[0])
+            self.assertIn("recovered valid response", retry_absorbed[0])
+        finally:
+            fwd._tlog_fn = old_tlog
+
+    async def test_non_retryable_failure_logged_transparently(self):
+        """HTTP 400 Bad Request logs [FAILED ATTEMPT] with status and error detail."""
+        captured_logs = []
+        import proxy.proxy_forwarder as fwd
+        old_tlog = fwd._tlog_fn
+        fwd._tlog_fn = lambda msg: captured_logs.append(msg)
+        try:
+            payload = {
+                "model": "open-free/bad-request-test",
+                "messages": [{"role": "user", "content": "Bad request"}]
+            }
+            resp = await self.client.post("/v1/chat/completions", json=payload)
+            self.assertEqual(resp.status, 400)
+            
+            failed_logs = [l for l in captured_logs if "[FAILED ATTEMPT]" in l]
+            self.assertTrue(len(failed_logs) >= 1, "Expected [FAILED ATTEMPT] in console log")
+            self.assertIn("status=400", failed_logs[0])
+            self.assertIn("Decision: Non-retryable error", failed_logs[0])
+        finally:
+            fwd._tlog_fn = old_tlog
+
+    def test_config_change_and_circuit_events_logged(self):
+        """Config changes and circuit transitions are transparently logged."""
+        captured_logs = []
+        router = ModelRouter()
+        router.set_tlog(lambda msg: captured_logs.append(msg))
+
+        # 1. Update routes
+        router.update_from_dict({
+            "default_route": {"name": "Test Default", "upstream_url": "https://test.com/v1"}
+        })
+        config_logs = [l for l in captured_logs if "[CONFIG CHANGE]" in l]
+        self.assertTrue(len(config_logs) >= 1, "Expected [CONFIG CHANGE] log")
+
+        # 2. Trip quota
+        rule = router.default_rule
+        rule.mark_quota_exhaustion("Hard test limit reached")
+        quota_logs = [l for l in captured_logs if "[CIRCUIT TRIPPED - QUOTA]" in l]
+        self.assertTrue(len(quota_logs) >= 1, "Expected [CIRCUIT TRIPPED - QUOTA] log")
+        self.assertIn("Hard test limit reached", quota_logs[0])
+
+        # 3. Reset circuit
+        router.reset_all_circuits()
+        reset_logs = [l for l in captured_logs if "[CIRCUITS RESET]" in l]
+        self.assertTrue(len(reset_logs) >= 1, "Expected [CIRCUITS RESET] log")
 
 
 if __name__ == "__main__":
