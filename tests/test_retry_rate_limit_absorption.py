@@ -648,6 +648,49 @@ class TestRateLimitAbsorptionE2E(AioHTTPTestCase):
         reset_logs = [l for l in captured_logs if "[CIRCUITS RESET]" in l]
         self.assertTrue(len(reset_logs) >= 1, "Expected [CIRCUITS RESET] log")
 
+    def test_calculate_retry_delay_modes_and_clamping(self):
+        """Verify calculate_retry_delay logic across immediate, linear, exponential, and Retry-After headers."""
+        from proxy.model_router import calculate_retry_delay
+
+        # 1. Immediate mode always returns 0.0
+        policy_imm = {"mode": "immediate", "max_retry_after_seconds": 10.0}
+        self.assertEqual(calculate_retry_delay(policy_imm, 0), 0.0)
+        self.assertEqual(calculate_retry_delay(policy_imm, 3), 0.0)
+        self.assertEqual(calculate_retry_delay(policy_imm, 1, parsed_after=5.0), 0.0)
+
+        # 2. Linear mode: base = 0.25 * (attempt + 1) + jitter [0.05, 0.25]
+        policy_lin = {"mode": "linear", "max_retry_after_seconds": 5.0}
+        # attempt 0: base 0.25 + [0.05, 0.25] -> [0.30, 0.50]
+        delay_a0 = calculate_retry_delay(policy_lin, 0)
+        self.assertGreaterEqual(delay_a0, 0.30)
+        self.assertLessEqual(delay_a0, 0.50)
+
+        # attempt 2: base 0.75 + [0.05, 0.25] -> [0.80, 1.00]
+        delay_a2 = calculate_retry_delay(policy_lin, 2)
+        self.assertGreaterEqual(delay_a2, 0.80)
+        self.assertLessEqual(delay_a2, 1.00)
+
+        # 3. Exponential mode: base = 0.5 * (2 ** attempt) + jitter [0.1, 0.4]
+        policy_exp = {"mode": "exponential", "max_retry_after_seconds": 5.0}
+        # attempt 0: base 0.5 + [0.1, 0.4] -> [0.60, 0.90]
+        delay_e0 = calculate_retry_delay(policy_exp, 0)
+        self.assertGreaterEqual(delay_e0, 0.60)
+        self.assertLessEqual(delay_e0, 0.90)
+
+        # attempt 1: base 1.0 + [0.1, 0.4] -> [1.10, 1.40]
+        delay_e1 = calculate_retry_delay(policy_exp, 1)
+        self.assertGreaterEqual(delay_e1, 1.10)
+        self.assertLessEqual(delay_e1, 1.40)
+
+        # 4. Parsed Retry-After within max_retry_after_seconds is honored directly
+        self.assertEqual(calculate_retry_delay(policy_lin, 0, parsed_after=2.5), 2.5)
+        self.assertEqual(calculate_retry_delay(policy_exp, 0, parsed_after=1.2), 1.2)
+
+        # 5. Parsed Retry-After exceeding max_retry_after_seconds is clamped to algorithmic max
+        policy_clamped = {"mode": "linear", "max_retry_after_seconds": 0.6}
+        delay_clamp = calculate_retry_delay(policy_clamped, 2, parsed_after=120.0)
+        self.assertLessEqual(delay_clamp, 0.6)
+
 
 if __name__ == "__main__":
     unittest.main()

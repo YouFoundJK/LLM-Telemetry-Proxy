@@ -30,6 +30,11 @@ try:
 except ImportError:
     from fast_json import json_loads, json_dumps
 
+try:
+    from proxy.model_router import calculate_retry_delay
+except ImportError:
+    from model_router import calculate_retry_delay
+
 from proxy.telemetry_db import (
     log_call,
     log_proxy_call,
@@ -81,8 +86,6 @@ def evaluate_retry_condition(
     retry_on_status = set(retry_policy.get("retry_on_status", [429, 502, 503, 504, 529]))
     retry_patterns = [p.lower() for p in retry_policy.get("retry_on_body_patterns", [])]
     retry_on_empty = bool(retry_policy.get("retry_on_empty", True))
-    max_retry_after = float(retry_policy.get("max_retry_after_seconds", 10.0))
-    mode = str(retry_policy.get("mode", "immediate")).lower()
 
     is_retryable = False
     reason = None
@@ -191,16 +194,7 @@ def evaluate_retry_condition(
 
     parsed_after = parse_retry_after(retry_after_hdr) if retry_after_hdr else None
 
-    if mode == "immediate":
-        # Immediate zero-delay retry policy mode: replay immediately without upstream blocking
-        delay = 0.0
-    else:
-        # Exponential backoff mode
-        if parsed_after is not None and 0.0 <= parsed_after <= max_retry_after:
-            delay = parsed_after
-        else:
-            delay = min(max_retry_after, 0.5 * (2 ** attempt)) + random.uniform(0.1, 0.4)
-
+    delay = calculate_retry_delay(retry_policy, attempt, parsed_after=parsed_after)
     return True, delay, reason
 
 
@@ -349,7 +343,7 @@ async def handle_streaming_upstream(
     # If upstream stream ended with 0 content / 0 tool calls
     if not stream_retry_needed and not has_real_content and retry_policy.get("retry_on_empty", True):
         stream_retry_needed = True
-        stream_delay = 0.0
+        stream_delay = calculate_retry_delay(retry_policy, attempt)
         stream_reason = "Upstream model returned empty content (0 tokens in stream)"
 
     if stream_retry_needed and attempt < max_retries:

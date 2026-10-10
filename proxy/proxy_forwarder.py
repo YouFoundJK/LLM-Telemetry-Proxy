@@ -32,9 +32,9 @@ except ImportError:
     from fast_json import json_loads, json_dumps, json_dumps_bytes
 
 try:
-    from proxy.model_router import build_upstream_url, apply_upstream_api_key, AcquiredSlot, is_quota_exhaustion
+    from proxy.model_router import build_upstream_url, apply_upstream_api_key, AcquiredSlot, is_quota_exhaustion, calculate_retry_delay
 except ImportError:
-    from model_router import build_upstream_url, apply_upstream_api_key, AcquiredSlot, is_quota_exhaustion
+    from model_router import build_upstream_url, apply_upstream_api_key, AcquiredSlot, is_quota_exhaustion, calculate_retry_delay
 
 from proxy.telemetry_db import (
     classify_endpoint,
@@ -457,7 +457,7 @@ async def handle_proxy(request: web.Request) -> web.StreamResponse:
                         if attempt < max_retries and can_retry:
                             target_limiter.record_retry_attempt()
                             retry_needed = True
-                            retry_delay = 0.0 if str(retry_policy.get("mode", "immediate")).lower() == "immediate" else (min(float(retry_policy.get("max_retry_after_seconds", 10.0)), 0.5 * (2 ** attempt)) + random.uniform(0.1, 0.4))
+                            retry_delay = calculate_retry_delay(retry_policy, attempt)
                             retry_reason = f"Upstream {'timeout' if is_timeout else 'disconnect/no response'}: {net_err_msg}"
                             _tlog_fn(f"[telemetry] [RETRY TRIGGERED] req_id={req_id} model={model} path={path} route='{route_name}' upstream='{active_upstream_url}' reason='{retry_reason}' attempt={attempt+1}/{max_retries+1}. Re-dispatching with delay={retry_delay:.2f}s...")
                         else:
@@ -682,7 +682,7 @@ async def _simple_forward(request, path, method):
                         if attempt < max_retries and retry_policy.get("retry_on_disconnect", True):
                             target_limiter.record_retry_attempt()
                             retry_needed = True
-                            retry_delay = 0.0 if str(retry_policy.get("mode", "immediate")).lower() == "immediate" else (0.5 * (2 ** attempt) + random.uniform(0.05, 0.2))
+                            retry_delay = calculate_retry_delay(retry_policy, attempt)
                             retry_reason = f"Upstream connection failure: {type(net_err).__name__}"
                             _tlog_fn(f"[telemetry] [RETRY TRIGGERED] _simple_forward on {path} route='{route_res.route_name}' connection failure: '{retry_reason}' (attempt {attempt+1}/{max_retries+1}). Re-dispatching with delay={retry_delay:.2f}s...")
                         elif route_idx < len(route_sequence) - 1:

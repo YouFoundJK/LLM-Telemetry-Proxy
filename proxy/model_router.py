@@ -11,6 +11,7 @@ Client API keys pass through directly to the target upstream.
 import asyncio
 import json
 import os
+import random
 import re
 import sys
 import time
@@ -47,7 +48,7 @@ def normalize_timeout(timeout: Optional[Dict[str, Any]]) -> Dict[str, float]:
 DEFAULT_RETRY_POLICY: Dict[str, Any] = {
     "enabled": True,
     "max_retries": 3,
-    "mode": "immediate",  # "immediate" (zero-delay) or "exponential" (backoff)
+    "mode": "immediate",  # "immediate" (zero-delay), "linear" (jittered linear), or "exponential" (backoff)
     "retry_on_status": [429, 502, 503, 504, 529],
     "retry_on_body_patterns": [
         "rate limit", "rate_limit", "rate_limit_exceeded",
@@ -79,7 +80,11 @@ def normalize_retry_policy(policy: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         merged["max_retries"] = 3
 
     merged["enabled"] = bool(merged.get("enabled", True)) and (merged["max_retries"] > 0)
-    merged["mode"] = "exponential" if str(merged.get("mode", "")).lower() == "exponential" else "immediate"
+    mode_raw = str(merged.get("mode", "")).lower().strip()
+    if mode_raw in ("linear", "exponential", "immediate"):
+        merged["mode"] = mode_raw
+    else:
+        merged["mode"] = "immediate"
     merged["retry_on_empty"] = bool(merged.get("retry_on_empty", True))
     merged["retry_on_disconnect"] = bool(merged.get("retry_on_disconnect", True))
     merged["retry_on_timeout"] = bool(merged.get("retry_on_timeout", False))
@@ -107,6 +112,38 @@ def normalize_retry_policy(policy: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         merged["max_retry_after_seconds"] = 10.0
 
     return merged
+
+
+def calculate_retry_delay(
+    retry_policy: Optional[Dict[str, Any]],
+    attempt: int,
+    parsed_after: Optional[float] = None,
+) -> float:
+    """
+    Centralized, DRY calculation of retry delay adhering to policy mode, attempt index,
+    jitter distribution, and Retry-After header clamping.
+    """
+    if not retry_policy:
+        return 0.0
+
+    max_retry_after = float(retry_policy.get("max_retry_after_seconds", 10.0))
+    mode = str(retry_policy.get("mode", "immediate")).lower()
+
+    if mode == "immediate":
+        return 0.0
+
+    if parsed_after is not None and 0.0 <= parsed_after <= max_retry_after:
+        return parsed_after
+
+    if mode == "linear":
+        base_linear = 0.25 * (attempt + 1)
+        jitter = random.uniform(0.05, 0.25)
+        return min(max_retry_after, base_linear + jitter)
+
+    # Exponential backoff (default fallback)
+    base_exp = 0.5 * (2 ** attempt)
+    jitter = random.uniform(0.1, 0.4)
+    return min(max_retry_after, base_exp + jitter)
 
 
 DEFAULT_CIRCUIT_BREAKER: Dict[str, Any] = {
