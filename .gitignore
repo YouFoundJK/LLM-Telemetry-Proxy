@@ -15,11 +15,7 @@ build/
 *.db-shm
 *.db-journal
 *.db.bak
-data/*.db
-data/*.db-wal
-data/*.db-shm
-data/*.db-journal
-data/*.db.bak
+data
 
 # Environment / Local settings
 .env
@@ -31,12 +27,6 @@ data/*.db.bak
 *.pid
 .dashboard.*
 .proxy.*
-data/*.log
-data/.*.pid
-data/.*.port
-data/token_budget.json
-data/model_routes.json
-data/*.tmp
 
 # Raw Payload Logger
 logger/
@@ -52,3 +42,4 @@ Thumbs.db
 .idea/
 *.swp
 *.swo
+*.csv
