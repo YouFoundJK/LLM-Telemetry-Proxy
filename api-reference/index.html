@@ -23,7 +23,7 @@
       
       
       <link rel="icon" href="../assets/images/favicon.png">
-      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
     
     
       
@@ -53,7 +53,7 @@
       
     
     
-    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
     
       
 
@@ -724,6 +724,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#get-apiserver-status" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        GET /api/server-status
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -969,6 +980,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#get-apiserver-status" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        GET /api/server-status
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -1172,6 +1194,8 @@
 <p>High-throughput columnar sync endpoint (<code>columns</code> + <code>rows</code> matrix, optional gzip) used by the browser IndexedDB Data Lake. Reads rows and <code>db_fingerprint</code> inside a single <code>BEGIN DEFERRED</code> WAL snapshot and supports incremental delta sync via <code>since_id</code> (or <code>since_ts</code>, <code>from</code>, <code>to</code>, <code>model</code>, <code>call_type</code>, <code>errors_only</code>, <code>limit</code>).</p>
 <h4 id="get-health-or-apihealth"><code>GET /health</code> (or <code>/api/health</code>)</h4>
 <p>Returns dashboard health and database maintenance metadata: <code>status</code>, <code>db_path</code>, <code>db_exists</code>, <code>db_size_mb</code>, <code>db_fingerprint</code>, <code>compaction_version</code>, <code>last_compaction_ts</code>, <code>db_backup_exists</code>, <code>db_backup_path</code>, <code>db_backup_size_mb</code>, and <code>dashboard_html</code>.</p>
+<h4 id="get-apiserver-status"><code>GET /api/server-status</code></h4>
+<p>Proxies live e-INFRA node telemetry (<code>STATUS_API</code>) and returns <code>models</code> (currently <code>online</code> nodes with queue depth, throughput, and KV cache usage), <code>down_models</code> (<code>down</code> nodes with <code>last_seen</code>), <code>archived_models</code> (<code>archived</code> model names), and <code>fetched_at</code>. Non-<code>200</code> or non-list upstream responses return <code>502</code>, and nameless records are filtered out.</p>
 <hr />
 <h3 id="cost-model-configuration">Cost &amp; Model Configuration</h3>
 <h4 id="get-apicosts"><code>GET /api/costs</code></h4>

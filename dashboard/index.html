@@ -23,7 +23,7 @@
       
       
       <link rel="icon" href="../assets/images/favicon.png">
-      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
     
     
       
@@ -53,7 +53,7 @@
       
     
     
-    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
     
       
 
@@ -652,10 +652,21 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#7-control-panel-one-click-database-compaction" class="md-nav__link">
+  <a href="#7-live-model-nodes-e-infra-node-lifecycle-customization" class="md-nav__link">
     <span class="md-ellipsis">
       
-        7. Control Panel &amp; One-Click Database Compaction
+        7. Live Model Nodes (e-INFRA) &amp; Node Lifecycle Customization
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#8-control-panel-one-click-database-compaction" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        8. Control Panel &amp; One-Click Database Compaction
       
     </span>
   </a>
@@ -834,10 +845,21 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#7-control-panel-one-click-database-compaction" class="md-nav__link">
+  <a href="#7-live-model-nodes-e-infra-node-lifecycle-customization" class="md-nav__link">
     <span class="md-ellipsis">
       
-        7. Control Panel &amp; One-Click Database Compaction
+        7. Live Model Nodes (e-INFRA) &amp; Node Lifecycle Customization
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#8-control-panel-one-click-database-compaction" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        8. Control Panel &amp; One-Click Database Compaction
       
     </span>
   </a>
@@ -915,7 +937,14 @@
 - Structured view of function / tool call arguments.
 - Filter by model, status code, or keyword search.</p>
 <hr />
-<h3 id="7-control-panel-one-click-database-compaction">7. Control Panel &amp; One-Click Database Compaction</h3>
+<h3 id="7-live-model-nodes-e-infra-node-lifecycle-customization">7. Live Model Nodes (e-INFRA) &amp; Node Lifecycle Customization</h3>
+<p>Located in the <strong>Live Model Nodes (e-INFRA)</strong> sidebar and its <strong>Edit</strong> modal (<code>Customize Live Model Nodes</code>):
+- <strong>Top-Insertion for New Models</strong>: Newly launched online models are automatically prepended to the top of your active list with a 24-hour <code>NEW</code> badge instead of being buried at the bottom.
+- <strong>Fast Reordering &amp; Filtering</strong>: Filter by model name, drag-and-drop rows, or use <code>⤒</code> (Move to Top) / <code>▲</code> / <code>▼</code> arrows (with keyboard focus preservation and <code>Escape</code> dismissal) plus bulk <code>Show All</code> / <code>Hide All</code> controls.
+- <strong>Manual Deprecation &amp; Collapsible Archive Drawer</strong>: Click <code>⊘</code> on any model (or <code>Deprecate Unchecked</code> for bulk cleanup) to move unwanted models into the collapsible <strong>Deprecated &amp; Offline</strong> drawer, where you can <code>Restore</code> online models to the top, <code>Undeprecate</code> temporarily offline models, or <code>Remove</code> / <code>Purge Offline</code> entries.
+- <strong>Automatic Retirement Pruning</strong>: Models reported as <code>archived</code> upstream, vanished legacy entries, and <code>down</code> models offline past a 7-day grace window are automatically cleaned up (and listed in a dismissible banner) without losing order for temporarily down nodes.</p>
+<hr />
+<h3 id="8-control-panel-one-click-database-compaction">8. Control Panel &amp; One-Click Database Compaction</h3>
 <p>Located in the <strong>Control Panel -&gt; Database Maintenance</strong> card:
 - <strong>30-Day Retention + 30-Day Historical Rollups</strong>: Keeps the most recent 30 days of calls untouched at per-call granularity and rolls up older data into 30-day summary buckets.
 - <strong>Automatic Pre-Compression Backup (<code>.db.bak</code>)</strong>: Clicking <strong>Run Database Compression (<code>db_compress.py</code>)</strong> creates and verifies a WAL-safe online backup (<code>data/llm_telemetry.db.bak</code>) before modifying any rows, retains it on disk, and displays its status and size in the card.
