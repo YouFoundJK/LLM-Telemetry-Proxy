@@ -495,6 +495,37 @@ const TelemetryAPI = (() => {
     return `${BASE_URL}/api/raw-log/stream`;
   }
 
+  /**
+   * GET /api/proxy/auth — get Universal Proxy Access Key status.
+   */
+  async function getProxyAuth(options = {}) {
+    const url = `${BASE_URL}/api/proxy/auth`;
+    const response = await fetchWithRetry(url, { isBackground: true, ...options });
+    return handleResponse(response);
+  }
+
+  /**
+   * POST /api/proxy/auth — generate, save, or clear Universal Proxy Access Key.
+   */
+  async function saveProxyAuth(payload = {}) {
+    const url = `${BASE_URL}/api/proxy/auth`;
+    const response = await fetchWithRetry(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return handleResponse(response);
+  }
+
+  /**
+   * POST /api/proxy/routes/{id}/reset-cooldown — reset circuit breaker cooldown via dashboard proxy bridge.
+   */
+  async function resetRouteCooldown(routeId) {
+    const url = `${BASE_URL}/api/proxy/routes/${encodeURIComponent(routeId)}/reset-cooldown`;
+    const response = await fetchWithRetry(url, { method: 'POST' });
+    return handleResponse(response);
+  }
+
   return {
     query,
     queryBulk,
@@ -512,6 +543,9 @@ const TelemetryAPI = (() => {
     getProxyRoutes,
     saveProxyRoutes,
     testProxyRoute,
+    getProxyAuth,
+    saveProxyAuth,
+    resetRouteCooldown,
     runDbCompress,
     getRawLogStatus,
     toggleRawLog,

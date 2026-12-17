@@ -25,8 +25,10 @@ if str(REPO_ROOT) not in sys.path:
 
 try:
     from proxy.fast_json import json_loads, json_dumps
+    from proxy.env_secrets import redact_secrets, redact_secrets_in_obj
 except ImportError:
     from fast_json import json_loads, json_dumps
+    from env_secrets import redact_secrets, redact_secrets_in_obj
 
 from proxy.telemetry_db import (
     _token_budget,
@@ -61,20 +63,31 @@ def format_size(bytes_val: int) -> str:
 
 def _sanitize_headers(req_headers: dict) -> dict:
     safe_req_headers = {}
-    sensitive_keys = {"authorization", "api-key", "x-api-key", "x-auth-token", "proxy-authorization"}
+    sensitive_keys = {
+        "authorization", "api-key", "x-api-key", "x-auth-token",
+        "proxy-authorization", "x-proxy-key", "cookie", "set-cookie",
+        "x-goog-api-key", "anthropic-api-key", "x-openai-api-key",
+    }
     for k, v in (req_headers or {}).items():
         k_lower = str(k).lower()
         if k_lower in sensitive_keys and isinstance(v, str):
-            if v.startswith("Bearer ") and len(v) > 17:
-                token = v[7:]
-                masked = f"Bearer {token[:4]}...{token[-4:]}"
+            low = v.lower()
+            if low.startswith("bearer ") or low.startswith("basic "):
+                prefix = v[:7] if low.startswith("bearer ") else v[:6]
+                token = v[len(prefix):].strip()
+                if len(token) > 10:
+                    masked = f"{prefix}{token[:4]}...{token[-4:]}"
+                else:
+                    masked = f"{prefix}***"
             elif len(v) > 10:
                 masked = f"{v[:4]}...{v[-4:]}"
             else:
                 masked = "***"
-            safe_req_headers[k] = masked
+            safe_req_headers[str(k)] = masked
+        elif isinstance(v, str):
+            safe_req_headers[str(k)] = redact_secrets(v)
         else:
-            safe_req_headers[k] = v
+            safe_req_headers[str(k)] = v
     return safe_req_headers
 
 
@@ -91,12 +104,13 @@ def make_raw_payload_start_record(
     seq: int = None,
 ) -> dict:
     safe_req_headers = _sanitize_headers(req_headers)
+    safe_payload = redact_secrets_in_obj(payload_obj) if payload_obj is not None else None
     return {
         "id": req_id,
         "seq": seq,
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "status": "in_progress",
-        "endpoint": path,
+        "endpoint": redact_secrets(path),
         "method": method,
         "call_type": call_type,
         "model": model,
@@ -107,14 +121,14 @@ def make_raw_payload_start_record(
         },
         "request": {
             "headers": safe_req_headers,
-            "payload": payload_obj,
-            "messages": payload_obj.get("messages") if isinstance(payload_obj, dict) else None,
-            "prompt": payload_obj.get("prompt") if isinstance(payload_obj, dict) else None,
-            "input": payload_obj.get("input") if isinstance(payload_obj, dict) else None,
+            "payload": safe_payload,
+            "messages": safe_payload.get("messages") if isinstance(safe_payload, dict) else None,
+            "prompt": safe_payload.get("prompt") if isinstance(safe_payload, dict) else None,
+            "input": safe_payload.get("input") if isinstance(safe_payload, dict) else None,
             "parameters": {
-                k: v for k, v in payload_obj.items()
+                k: v for k, v in safe_payload.items()
                 if k not in ("messages", "prompt", "input")
-            } if isinstance(payload_obj, dict) else {},
+            } if isinstance(safe_payload, dict) else {},
         },
         "response": {
             "status_code": None,
@@ -166,12 +180,19 @@ def make_raw_payload_record(
     seq: int = None,
 ) -> dict:
     safe_req_headers = _sanitize_headers(req_headers)
+    safe_resp_headers = _sanitize_headers(resp_headers) if resp_headers else {}
+    safe_error = redact_secrets(error)
+    safe_payload = redact_secrets_in_obj(payload_obj) if payload_obj is not None else None
+    safe_raw_json = redact_secrets_in_obj(raw_resp_json) if raw_resp_json is not None else None
+    safe_content = redact_secrets(content_text) if isinstance(content_text, str) else content_text
+    safe_reasoning = redact_secrets(reasoning_text) if isinstance(reasoning_text, str) else reasoning_text
+    safe_tool_calls = redact_secrets_in_obj(tool_calls) if tool_calls is not None else None
     return {
         "id": req_id,
         "seq": seq,
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "status": "completed",
-        "endpoint": path,
+        "endpoint": redact_secrets(path),
         "method": method,
         "call_type": call_type,
         "model": model,
@@ -182,18 +203,18 @@ def make_raw_payload_record(
         },
         "request": {
             "headers": safe_req_headers,
-            "payload": payload_obj,
-            "messages": payload_obj.get("messages") if isinstance(payload_obj, dict) else None,
-            "prompt": payload_obj.get("prompt") if isinstance(payload_obj, dict) else None,
-            "input": payload_obj.get("input") if isinstance(payload_obj, dict) else None,
+            "payload": safe_payload,
+            "messages": safe_payload.get("messages") if isinstance(safe_payload, dict) else None,
+            "prompt": safe_payload.get("prompt") if isinstance(safe_payload, dict) else None,
+            "input": safe_payload.get("input") if isinstance(safe_payload, dict) else None,
             "parameters": {
-                k: v for k, v in payload_obj.items()
+                k: v for k, v in safe_payload.items()
                 if k not in ("messages", "prompt", "input")
-            } if isinstance(payload_obj, dict) else {},
+            } if isinstance(safe_payload, dict) else {},
         },
         "response": {
             "status_code": status_code,
-            "headers": dict(resp_headers) if resp_headers else {},
+            "headers": safe_resp_headers,
             "is_stream": bool(is_stream),
             "ttfb_ms": round(ttfb_ms, 2) if ttfb_ms is not None else None,
             "total_ms": round(total_ms, 2) if total_ms is not None else None,
@@ -205,12 +226,12 @@ def make_raw_payload_record(
                 "total_tokens": ((input_tokens or 0) + (output_tokens or 0)) if (input_tokens is not None or output_tokens is not None) else None,
             },
             "content": {
-                "text": content_text,
-                "reasoning_content": reasoning_text,
-                "tool_calls": tool_calls,
+                "text": safe_content,
+                "reasoning_content": safe_reasoning,
+                "tool_calls": safe_tool_calls,
             },
-            "raw_json": raw_resp_json,
-            "error": error,
+            "raw_json": safe_raw_json,
+            "error": safe_error,
         },
     }
 
@@ -317,7 +338,7 @@ def set_admin_router(router, default_upstream, tlog=None):
     _model_router = router
     _default_upstream = default_upstream
     if tlog:
-        _tlog_fn = tlog
+        _tlog_fn = lambda msg: tlog(redact_secrets(str(msg)))
 
 
 async def handle_health(request: web.Request) -> web.Response:
@@ -366,7 +387,7 @@ async def handle_routes_get(request: web.Request) -> web.Response:
     """GET /v1/routes or /routes — retrieves active routing configuration."""
     if not _model_router:
         return web.json_response({"error": "Router not initialized"}, status=500)
-    return web.json_response(_model_router.to_dict())
+    return web.json_response(_model_router.to_dict(mask_keys=True))
 
 
 async def handle_routes_save(request: web.Request) -> web.Response:
@@ -408,7 +429,7 @@ async def handle_routes_save(request: web.Request) -> web.Response:
         return web.json_response({
             "success": True,
             "message": "Routes updated and saved successfully",
-            "config": _model_router.to_dict(),
+            "config": _model_router.to_dict(mask_keys=True),
         })
     except Exception as e:
         return web.json_response({"error": str(e)}, status=400)
@@ -500,7 +521,7 @@ async def handle_route_reset_cooldown(request: web.Request) -> web.Response:
     return web.json_response({
         "success": True,
         "message": f"Circuit breaker for route '{rule.name}' ({route_id}) has been reset.",
-        "route": rule.to_dict(),
+        "route": rule.to_dict(mask_keys=True),
     })
 
 

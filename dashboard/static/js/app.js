@@ -474,33 +474,30 @@ const App = (() => {
   }
 
   function resolveRouteForModel(modelName, routesConfig) {
+    // Mirrors ModelRouter.resolve_chain(): the default route is an ordinary route competing on
+    // its own pattern / exclude pattern / priority. Returns the highest-priority match.
     if (!modelName || !routesConfig) return null;
     const cleanName = String(modelName).trim();
-    const routes = routesConfig.routes || [];
-    const sortedRoutes = [...routes].filter(r => r && r.enabled !== false).sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
+    const all = [...(routesConfig.routes || [])];
+    if (routesConfig.default_route) all.push({ ...routesConfig.default_route, is_default: true });
+    const sortedRoutes = all
+      .filter(r => r && r.enabled !== false)
+      .sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
     for (const r of sortedRoutes) {
       if (r.exclude_pattern) {
         try {
           if (new RegExp(r.exclude_pattern, 'i').test(cleanName)) continue;
         } catch(e) {}
       }
+      const fallbackName = r.is_default ? 'Default Upstream' : 'Custom Route';
       if (!r.pattern || r.pattern === '.*') {
-        return r.name || 'Custom Route';
+        return r.name || fallbackName;
       }
       try {
         if (new RegExp(r.pattern, 'i').test(cleanName)) {
-          return r.name || 'Custom Route';
+          return r.name || fallbackName;
         }
       } catch(e) {}
-    }
-    const def = routesConfig.default_route;
-    if (def && def.enabled !== false) {
-      if (def.exclude_pattern) {
-        try {
-          if (new RegExp(def.exclude_pattern, 'i').test(cleanName)) return null;
-        } catch(e) {}
-      }
-      return def.name || 'Default Upstream';
     }
     return null;
   }
@@ -1843,6 +1840,9 @@ const App = (() => {
       if (bundle && bundle.routes) {
         renderRoutesUI();
       }
+      if (bundle && bundle.proxy_auth) {
+        renderProxyAuthStatus(bundle.proxy_auth);
+      }
 
       // 5. Process Raw Log Status
       if (bundle && bundle.raw_log_status) {
@@ -2029,21 +2029,39 @@ const App = (() => {
         ? `<div style="margin-top:3px;"><span class="badge-tag" style="background:rgba(248,81,73,0.15); color:var(--red); font-size:10px;" title="Negative regex: models matching this pattern will NEVER trigger fallback to default upstream">🚫 Exclude: <code>${UI.escapeHtml(defRoute.exclude_pattern)}</code></span></div>`
         : '';
       const defUpstreamVal = defRoute.upstream_url || document.getElementById('proxyConfigUpstream')?.value?.trim() || 'https://openrouter.ai/api/v1';
+      const defPrio = defRoute.priority ?? 0;
+      const defPattern = defRoute.pattern || '.*';
+      const isCatchAll = (p) => !p || p === '.*';
+      const poolSize = (prio, pattern) => {
+        const members = [...routes.filter(o => o.enabled !== false), ...(isDefEnabled ? [{ ...defRoute, pattern: defPattern }] : [])];
+        return members.filter(o => (o.priority ?? 0) === prio && (o.pattern === pattern || isCatchAll(o.pattern) || isCatchAll(pattern))).length;
+      };
+      const poolBadgeHtml = (n) => n > 1
+        ? `<span class="badge-tag" style="background:rgba(88,166,255,0.15); color:var(--accent); margin-left:4px; font-size:9px;" title="Equal-priority pool: ${n} routes share this traffic equally">⚖️ Pool (${n})</span>`
+        : '';
+      const rewritesBadgeHtml = (r) => {
+        const rw = Array.isArray(r.request_rewrites) ? r.request_rewrites : [];
+        if (!rw.length) return '';
+        const autoN = rw.filter(x => x.source === 'auto').length;
+        const tip = rw.map(x => `${x.enabled === false ? '[off] ' : ''}${x.param}: ${x.action}${x.source === 'auto' ? ' (auto)' : ''}`).join('\n');
+        return `<span class="badge-tag" style="background:rgba(210,153,34,0.15); color:#d29922; margin-left:6px; font-size:10px;" title="${UI.escapeHtml(tip)}">🧩 ${rw.length} rewrite${rw.length === 1 ? '' : 's'}${autoN ? ` (${autoN} auto)` : ''}</span>`;
+      };
 
       const defaultRowHtml = `
         <tr data-route-id="default" style="${isDefEnabled ? 'background: rgba(59,130,246,0.04);' : 'opacity: 0.6; background: rgba(248,81,73,0.04);'} border-bottom: 2px solid var(--border);">
-          <td><span class="badge-tag" style="background:rgba(139,92,246,0.18); color:var(--purple); font-weight:700; font-size:10px;" title="Pinned System Default Base Route (Fallback for all unmatched models)">🛡️ DEFAULT</span></td>
+          <td style="color: var(--text-muted); font-size: 11px;">${defPrio}${poolBadgeHtml(isDefEnabled ? poolSize(defPrio, defPattern) : 0)}</td>
           <td style="font-weight: 600;">
             ${UI.escapeHtml(defRoute.name || 'Default Upstream')}
-            <span class="badge-tag" style="background:rgba(59,130,246,0.12); color:var(--accent); font-size:9px; margin-left:4px;">Base Fallback</span>
+            <span class="badge-tag" style="background:rgba(139,92,246,0.18); color:var(--purple); font-size:9px; margin-left:4px;" title="The default route cannot be deleted but is otherwise an ordinary route: same priority = same pool">🛡️ DEFAULT</span>
           </td>
           <td>
-            <code class="code-tag">.* (Fallback)</code>
+            <code class="code-tag">${UI.escapeHtml(defPattern)}</code>
             ${defExcludeBadge}
           </td>
           <td class="monospace-input" style="color: var(--accent); font-size: 11px;">
             ${UI.escapeHtml(defUpstreamVal)}
-            ${(defRoute.has_api_key || defRoute.api_key) ? '<span class="badge-tag" style="background:rgba(46,160,67,0.15); color:var(--green); margin-left:6px; font-size:10px;" title="Upstream API key stored — replaces client key">🔑 Key Stored</span>' : '<span class="badge-tag" style="opacity:0.5; margin-left:6px; font-size:10px;" title="No API key stored — client Authorization key passes through">Passthrough</span>'}
+            ${(defRoute.has_api_key || defRoute.api_key) ? '<span class="badge-tag" style="background:rgba(46,160,67,0.15); color:var(--green); margin-left:6px; font-size:10px;" title="Upstream API key stored in .env — replaces client key">🔑 Key Stored</span>' : '<span class="badge-tag" style="opacity:0.5; margin-left:6px; font-size:10px;" title="No API key stored — client Authorization key passes through">Passthrough</span>'}
+            ${rewritesBadgeHtml(defRoute)}
           </td>
           <td>
             <span class="concurrency-pill ${defActiveRunning > 0 ? 'active' : ''}" title="Max concurrent slots (Cooldown: ${defRoute.slot_cooldown_ms ?? 50}ms)">${defActiveRunning > 0 ? `${defActiveRunning}/` : ''}${defMaxConcVal}</span>
@@ -2092,11 +2110,7 @@ const App = (() => {
             ? '<span class="badge-status-inactive" style="font-size:10px;" title="Retries disabled (Direct pass-through)">⛔ Off</span>'
             : `<span class="badge-status-active" style="font-size:10px; background:rgba(56,139,253,0.15); color:var(--accent);" title="${rp?.max_retries ?? 3} retries (${rp?.mode || 'immediate'})">🔄 ${rp?.max_retries ?? 3} (${rp?.mode === 'exponential' ? 'exp' : 'fast'})</span>`;
 
-          const sharedPrioCount = routes.filter(other => other.enabled && other.pattern === r.pattern && (other.priority ?? 10) === (r.priority ?? 10)).length;
-          const isBalanced = ((State.routesConfig?.routing_strategy === 'balanced') || r.strategy === 'balanced');
-          const poolBadge = (isBalanced && sharedPrioCount > 1)
-            ? `<span class="badge-tag" style="background:rgba(88,166,255,0.15); color:var(--accent); margin-left:4px; font-size:9px;" title="Equal-priority balanced pool (${sharedPrioCount} routes sharing traffic)">⚡ Pool (${sharedPrioCount})</span>`
-            : '';
+          const poolBadge = isEnabled ? poolBadgeHtml(poolSize(r.priority ?? 10, r.pattern)) : '';
 
           const excludeBadge = r.exclude_pattern
             ? `<div style="margin-top:3px;"><span class="badge-tag" style="background:rgba(248,81,73,0.15); color:var(--red); font-size:10px;" title="Negative regex: models matching this pattern will NEVER trigger this route">🚫 Exclude: <code>${UI.escapeHtml(r.exclude_pattern)}</code></span></div>`
@@ -2112,7 +2126,8 @@ const App = (() => {
               </td>
               <td class="monospace-input" style="color: var(--accent); font-size: 11px;">
                 ${UI.escapeHtml(r.upstream_url)}
-                ${(r.has_api_key || r.api_key) ? '<span class="badge-tag" style="background:rgba(46,160,67,0.15); color:var(--green); margin-left:6px; font-size:10px;" title="Upstream API key stored — replaces client key">🔑 Key Stored</span>' : '<span class="badge-tag" style="opacity:0.5; margin-left:6px; font-size:10px;" title="No API key stored — client Authorization key passes through">Passthrough</span>'}
+                ${(r.has_api_key || r.api_key) ? '<span class="badge-tag" style="background:rgba(46,160,67,0.15); color:var(--green); margin-left:6px; font-size:10px;" title="Upstream API key stored in .env — replaces client key">🔑 Key Stored</span>' : '<span class="badge-tag" style="opacity:0.5; margin-left:6px; font-size:10px;" title="No API key stored — client Authorization key passes through">Passthrough</span>'}
+                ${rewritesBadgeHtml(r)}
               </td>
               <td>
                 <span class="concurrency-pill ${activeRunning > 0 ? 'active' : ''}" title="Max concurrent slots (Cooldown: ${r.slot_cooldown_ms ?? 50}ms)">${activeRunning > 0 ? `${activeRunning}/` : ''}${maxConcVal}</span>
@@ -2140,8 +2155,7 @@ const App = (() => {
         btn.addEventListener('click', async () => {
           const routeId = btn.dataset.routeId;
           try {
-            const resp = await fetch(`/v1/routes/${routeId}/reset-cooldown`, { method: 'POST' });
-            const data = await resp.json();
+            const data = await TelemetryAPI.resetRouteCooldown(routeId);
             if (data.success) {
               UI.showToast(`Circuit breaker reset: ${data.message || routeId}`);
               await loadRoutesConfig();
@@ -2172,15 +2186,16 @@ const App = (() => {
             id: 'default',
             is_default: true,
             name: def.name || 'Default Upstream',
-            pattern: '.*',
+            pattern: def.pattern || '.*',
             exclude_pattern: def.exclude_pattern || '',
             upstream_url: def.upstream_url || document.getElementById('proxyConfigUpstream')?.value?.trim() || 'https://openrouter.ai/api/v1',
             api_key: def.api_key || '',
-            priority: 0,
-            strategy: 'inherit',
+            api_key_env: def.api_key_env || null,
+            priority: def.priority ?? 0,
             max_concurrent: def.max_concurrent ?? parseInt(document.getElementById('defaultRouterMaxConcurrent')?.value || '4', 10),
             slot_cooldown_ms: def.slot_cooldown_ms ?? 50,
             retry_policy: def.retry_policy,
+            request_rewrites: def.request_rewrites || [],
             enabled: def.enabled !== false
           });
         });
@@ -2288,17 +2303,17 @@ const App = (() => {
 
     if (isDefault) {
       if (defaultNoticeEl) defaultNoticeEl.style.display = 'block';
-      titleEl.textContent = '✏️ Edit Default Upstream Router';
+      titleEl.textContent = '✏️ Edit Default Upstream Route';
       idInput.value = 'default';
       nameInput.value = rule.name || 'Default Upstream';
-      patternInput.value = '.*';
-      patternInput.disabled = true;
-      if (patternHelpEl) patternHelpEl.textContent = 'System default catches all models not matched by higher priority rules (or excluded).';
+      patternInput.value = rule.pattern || '.*';
+      patternInput.disabled = false;
+      if (patternHelpEl) patternHelpEl.textContent = "Default route pattern (usually '.*'). It competes with other routes on priority like any route.";
       if (excludePatternInput) excludePatternInput.value = rule.exclude_pattern || '';
       upstreamInput.value = rule.upstream_url || '';
       if (apiKeyInput) apiKeyInput.value = rule.api_key || '';
-      priorityInput.value = 0;
-      priorityInput.disabled = true;
+      priorityInput.value = rule.priority ?? 0;
+      priorityInput.disabled = false;
       if (strategyInput) {
         strategyInput.value = 'inherit';
         strategyInput.disabled = true;
@@ -2390,8 +2405,155 @@ const App = (() => {
       }
     }
 
+    // Request rewrites + .env key reference
+    renderRewriteRows(Array.isArray(rule?.request_rewrites) ? rule.request_rewrites : []);
+    const envNameEl = document.getElementById('modalRouteApiKeyEnvName');
+    if (envNameEl) {
+      const rid = rule?.id || 'new route';
+      envNameEl.textContent = rule?.api_key_env || ('LLM_PROXY_KEY_' + String(rid).toUpperCase().replace(/[^A-Z0-9]+/g, '_'));
+    }
+
     modal.classList.add('open');
     nameInput.focus();
+  }
+
+  // ── Request rewrite editor (per route) ─────────────────────────────────
+  const REWRITE_ACTIONS = [
+    ['allow', 'allow (LiteLLM passthrough)'],
+    ['map_values', 'map values'],
+    ['rename', 'rename'],
+    ['set', 'set value'],
+    ['drop', 'drop'],
+  ];
+
+  function rewriteExtraValue(rw) {
+    if (!rw) return '';
+    if (rw.action === 'rename') return rw.to || '';
+    if (rw.action === 'map_values') {
+      return Object.entries(rw.values || {}).map(([k, v]) => {
+        if (v === null) return `${k}=null`;
+        if (typeof v === 'string' && !/^(null|true|false|-?\d+(\.\d+)?)$/.test(v)) return `${k}=${v}`;
+        return `${k}=${JSON.stringify(v)}`;
+      }).join(', ');
+    }
+    if (rw.action === 'set') { try { return JSON.stringify(rw.value); } catch { return ''; } }
+    return '';
+  }
+
+  function parseRewriteScalar(valStr) {
+    if (/^(null|true|false|-?\d+(\.\d+)?|".*")$/.test(valStr)) {
+      try { return JSON.parse(valStr); } catch { return valStr; }
+    }
+    return valStr;
+  }
+
+  function rewriteExtraPlaceholder(action) {
+    if (action === 'rename') return 'target key, e.g. max_completion_tokens';
+    if (action === 'map_values') return 'e.g. minimal=low, xhigh=high';
+    if (action === 'set') return 'JSON value, e.g. true or "low"';
+    return '(no extra value)';
+  }
+
+  function renderRewriteRows(rules) {
+    const list = document.getElementById('modalRewritesList');
+    if (!list) return;
+    list.innerHTML = '';
+    (rules || []).forEach(rw => list.appendChild(buildRewriteRow(rw)));
+    if (!rules || !rules.length) {
+      const empty = document.createElement('div');
+      empty.className = 'rewrite-empty';
+      empty.style.cssText = 'font-size: 11px; color: var(--text-muted); padding: 4px 0;';
+      empty.textContent = 'No rewrites: requests are forwarded to this route unchanged.';
+      list.appendChild(empty);
+    }
+  }
+
+  function buildRewriteRow(rw = {}) {
+    const row = document.createElement('div');
+    row.className = 'rewrite-row';
+    row.dataset.id = rw.id || '';
+    row.dataset.source = rw.source || 'manual';
+    row.dataset.meta = JSON.stringify({ learned_at: rw.learned_at, evidence: rw.evidence, hits: rw.hits, last_applied: rw.last_applied, note: rw.note });
+    row.style.cssText = 'display: grid; grid-template-columns: 18px 1.1fr 1fr 1.3fr 1fr auto auto; gap: 4px; align-items: center;';
+    const action = rw.action || 'allow';
+    const isAuto = rw.source === 'auto';
+    const tip = isAuto
+      ? `Auto-learned ${rw.learned_at || ''}${rw.hits ? ` · applied ${rw.hits}×` : ''}\n${rw.evidence || ''}`
+      : (rw.hits ? `Applied ${rw.hits}×` : 'Manual rule');
+    row.innerHTML = `
+      <input type="checkbox" class="rw-enabled" ${rw.enabled === false ? '' : 'checked'} title="Enabled">
+      <input type="text" class="proxy-input monospace-input rw-param" style="height: 26px; font-size: 11px;" placeholder="param (e.g. reasoning_effort)" value="${UI.escapeHtml(rw.param || '')}">
+      <select class="proxy-input rw-action" style="height: 26px; font-size: 11px; padding: 2px 4px;">
+        ${REWRITE_ACTIONS.map(([v, l]) => `<option value="${v}" ${v === action ? 'selected' : ''}>${l}</option>`).join('')}
+      </select>
+      <input type="text" class="proxy-input monospace-input rw-extra" style="height: 26px; font-size: 11px;" placeholder="${UI.escapeHtml(rewriteExtraPlaceholder(action))}" value="${UI.escapeHtml(rewriteExtraValue(rw))}">
+      <input type="text" class="proxy-input monospace-input rw-models" style="height: 26px; font-size: 11px;" placeholder="models regex (all)" value="${UI.escapeHtml(rw.models || '')}">
+      <span class="badge-tag" style="font-size: 9px; ${isAuto ? 'background: rgba(210,153,34,0.18); color: #d29922;' : 'opacity: 0.55;'}" title="${UI.escapeHtml(tip)}">${isAuto ? 'AUTO' : 'MANUAL'}</span>
+      <button type="button" class="btn-icon-action danger rw-delete" title="Delete rule">🗑️</button>
+    `;
+    const actionSel = row.querySelector('.rw-action');
+    const extra = row.querySelector('.rw-extra');
+    const syncExtra = () => {
+      const a = actionSel.value;
+      extra.placeholder = rewriteExtraPlaceholder(a);
+      extra.disabled = (a === 'allow' || a === 'drop');
+      if (extra.disabled) extra.value = '';
+    };
+    actionSel.addEventListener('change', syncExtra);
+    syncExtra();
+    row.querySelector('.rw-delete').addEventListener('click', () => {
+      row.remove();
+      const list = document.getElementById('modalRewritesList');
+      if (list && !list.querySelector('.rewrite-row')) renderRewriteRows([]);
+    });
+    return row;
+  }
+
+  function collectRewriteRows() {
+    const list = document.getElementById('modalRewritesList');
+    if (!list) return { rules: [], error: null };
+    const rules = [];
+    for (const row of list.querySelectorAll('.rewrite-row')) {
+      const param = row.querySelector('.rw-param').value.trim();
+      const action = row.querySelector('.rw-action').value;
+      const extraRaw = row.querySelector('.rw-extra').value.trim();
+      const models = row.querySelector('.rw-models').value.trim();
+      if (!param) continue;
+      let meta = {};
+      try { meta = JSON.parse(row.dataset.meta || '{}') || {}; } catch {}
+      const rule = {
+        id: row.dataset.id || ('rw_' + Math.random().toString(36).substring(2, 10)),
+        enabled: row.querySelector('.rw-enabled').checked,
+        param,
+        action,
+        models: models || null,
+        source: row.dataset.source || 'manual',
+      };
+      for (const k of ['learned_at', 'evidence', 'hits', 'last_applied', 'note']) {
+        if (meta[k] !== undefined && meta[k] !== null) rule[k] = meta[k];
+      }
+      if (models) {
+        try { new RegExp(models); } catch (e) { return { rules: [], error: `Invalid models regex in rewrite for '${param}': ${e.message}` }; }
+      }
+      if (action === 'rename') {
+        if (!extraRaw) return { rules: [], error: `Rewrite '${param}': rename needs a target key.` };
+        rule.to = extraRaw;
+      } else if (action === 'map_values') {
+        const values = {};
+        for (const pair of extraRaw.split(',')) {
+          const [k, ...rest] = pair.split('=');
+          if (!k || !k.trim() || !rest.length) continue;
+          values[k.trim()] = parseRewriteScalar(rest.join('=').trim());
+        }
+        if (!Object.keys(values).length) return { rules: [], error: `Rewrite '${param}': map values needs pairs like minimal=low.` };
+        rule.values = values;
+      } else if (action === 'set') {
+        if (!extraRaw) return { rules: [], error: `Rewrite '${param}': set needs a JSON value.` };
+        try { rule.value = JSON.parse(extraRaw); } catch { rule.value = extraRaw; }
+      }
+      rules.push(rule);
+    }
+    return { rules, error: null };
   }
 
   function closeRouteModal() {
@@ -2403,8 +2565,8 @@ const App = (() => {
     if (!State.routesConfig) {
       State.routesConfig = { default_route: {}, routes: [] };
     }
-    const stratVal = document.getElementById('routesRoutingStrategy')?.value || State.routesConfig?.routing_strategy || 'priority';
-    State.routesConfig.routing_strategy = stratVal;
+    // Equal priority is always pooled; the legacy global strategy switch no longer exists.
+    State.routesConfig.routing_strategy = 'balanced';
 
     const prevDef = State.routesConfig.default_route || {};
     const defUpstream = (State.userEditingConfig && document.getElementById('proxyConfigUpstream')?.value?.trim())
@@ -2416,7 +2578,8 @@ const App = (() => {
       ...prevDef,
       id: 'default',
       name: prevDef.name || 'Default Upstream',
-      pattern: '.*',
+      pattern: prevDef.pattern || '.*',
+      priority: prevDef.priority ?? 0,
       exclude_pattern: prevDef.exclude_pattern || null,
       upstream_url: defUpstream,
       api_key: prevDef.api_key || null,
@@ -2468,10 +2631,131 @@ const App = (() => {
     }
   }
 
+  function renderProxyAuthStatus(authData) {
+    const badge = document.getElementById('proxyAuthStatusBadge');
+    const input = document.getElementById('proxyAccessKeyInput');
+    if (badge && authData) {
+      if (authData.enabled) {
+        const lbls = (authData.labels || []).join(', ');
+        badge.textContent = `🔒 Auth Active (${authData.keys_count} key${authData.keys_count === 1 ? '' : 's'})`;
+        badge.style.background = 'rgba(46,160,67,0.15)';
+        badge.style.color = 'var(--green)';
+        badge.title = lbls ? `Active key label(s): ${lbls}` : 'Proxy access authentication enabled';
+      } else {
+        badge.textContent = '🔓 Open (No Auth)';
+        badge.style.background = 'rgba(248,81,73,0.12)';
+        badge.style.color = 'var(--red)';
+        badge.title = 'No proxy access key configured — anyone reaching this port can use stored upstream keys';
+      }
+    }
+    if (input && document.activeElement !== input && !input.dataset.showingGenerated && authData) {
+      input.value = authData.masked_key || '';
+    }
+  }
+
   function setupRouteEventListeners() {
+    const proxyKeyInput = document.getElementById('proxyAccessKeyInput');
+    const toggleProxyKeyBtn = document.getElementById('toggleProxyAccessKeyBtn');
+    const copyProxyKeyBtn = document.getElementById('copyProxyAccessKeyBtn');
+    const genProxyKeyBtn = document.getElementById('generateProxyAccessKeyBtn');
+    const saveProxyKeyBtn = document.getElementById('saveProxyAccessKeyBtn');
+    const clearProxyKeyBtn = document.getElementById('clearProxyAccessKeyBtn');
+
+    if (toggleProxyKeyBtn && proxyKeyInput) {
+      toggleProxyKeyBtn.addEventListener('click', () => {
+        if (proxyKeyInput.type === 'password') {
+          proxyKeyInput.type = 'text';
+          toggleProxyKeyBtn.textContent = '🔒 Hide';
+        } else {
+          proxyKeyInput.type = 'password';
+          toggleProxyKeyBtn.textContent = '👁️ Show';
+        }
+      });
+    }
+    if (copyProxyKeyBtn && proxyKeyInput) {
+      copyProxyKeyBtn.addEventListener('click', async () => {
+        const val = proxyKeyInput.value.trim();
+        if (!val) { UI.showToast('No proxy key to copy.', true); return; }
+        try {
+          await navigator.clipboard.writeText(val);
+          UI.showToast('Proxy access key copied to clipboard.');
+        } catch (e) {
+          proxyKeyInput.select();
+          UI.showToast('Selected key — press Ctrl+C to copy.');
+        }
+      });
+    }
+    if (genProxyKeyBtn && proxyKeyInput) {
+      genProxyKeyBtn.addEventListener('click', async () => {
+        try {
+          const res = await TelemetryAPI.saveProxyAuth({ generate: true });
+          if (res.success) {
+            proxyKeyInput.dataset.showingGenerated = '1';
+            proxyKeyInput.type = 'text';
+            proxyKeyInput.value = res.generated_key || '';
+            if (toggleProxyKeyBtn) toggleProxyKeyBtn.textContent = '🔒 Hide';
+            renderProxyAuthStatus(res);
+            UI.showToast('Generated new proxy access key and saved to .env — copy it now.');
+          } else {
+            UI.showToast(res.error || 'Failed to generate proxy key', true);
+          }
+        } catch (e) {
+          UI.showToast(`Error generating proxy key: ${e.message}`, true);
+        }
+      });
+    }
+    if (saveProxyKeyBtn && proxyKeyInput) {
+      saveProxyKeyBtn.addEventListener('click', async () => {
+        try {
+          const res = await TelemetryAPI.saveProxyAuth({ access_key: proxyKeyInput.value.trim() });
+          if (res.success) {
+            delete proxyKeyInput.dataset.showingGenerated;
+            proxyKeyInput.type = 'password';
+            if (toggleProxyKeyBtn) toggleProxyKeyBtn.textContent = '👁️ Show';
+            renderProxyAuthStatus(res);
+            UI.showToast(res.message || 'Proxy access key saved.');
+          } else {
+            UI.showToast(res.error || 'Failed to save proxy key', true);
+          }
+        } catch (e) {
+          UI.showToast(`Error saving proxy key: ${e.message}`, true);
+        }
+      });
+    }
+    if (clearProxyKeyBtn && proxyKeyInput) {
+      clearProxyKeyBtn.addEventListener('click', async () => {
+        if (!confirm('Clear the proxy access key and allow unauthenticated local requests?')) return;
+        try {
+          const res = await TelemetryAPI.saveProxyAuth({ access_key: '' });
+          if (res.success) {
+            delete proxyKeyInput.dataset.showingGenerated;
+            proxyKeyInput.value = '';
+            renderProxyAuthStatus(res);
+            UI.showToast(res.message || 'Proxy authentication disabled.');
+          } else {
+            UI.showToast(res.error || 'Failed to clear proxy key', true);
+          }
+        } catch (e) {
+          UI.showToast(`Error clearing proxy key: ${e.message}`, true);
+        }
+      });
+    }
+
     const addBtn = document.getElementById('addNewRouteBtn');
     if (addBtn) {
       addBtn.addEventListener('click', () => openRouteModal(null));
+    }
+
+    const addRewriteBtn = document.getElementById('addRewriteRuleBtn');
+    if (addRewriteBtn) {
+      addRewriteBtn.addEventListener('click', () => {
+        const list = document.getElementById('modalRewritesList');
+        if (!list) return;
+        list.querySelectorAll('.rewrite-empty').forEach(el => el.remove());
+        const row = buildRewriteRow({ param: 'reasoning_effort', action: 'allow', source: 'manual', enabled: true });
+        list.appendChild(row);
+        row.querySelector('.rw-param')?.focus();
+      });
     }
 
     const stratSelect = document.getElementById('routesRoutingStrategy');
@@ -2504,30 +2788,34 @@ const App = (() => {
         const pattern = document.getElementById('modalRoutePattern')?.value?.trim();
         const excludePattern = document.getElementById('modalRouteExcludePattern')?.value?.trim() || null;
         const upstream = document.getElementById('modalRouteUpstream')?.value?.trim();
-        const apiKey = document.getElementById('modalRouteApiKey')?.value?.trim() || null;
-        const priority = parseInt(document.getElementById('modalRoutePriority')?.value || '10', 10);
-        const strategy = document.getElementById('modalRouteStrategy')?.value || 'inherit';
+        const apiKey = document.getElementById('modalRouteApiKey')?.value?.trim() ?? '';
+        const priority = parseInt(document.getElementById('modalRoutePriority')?.value || (isDefault ? '0' : '10'), 10);
+        const strategy = 'balanced';
         const maxConcurrent = Math.max(1, parseInt(document.getElementById('modalRouteMaxConcurrent')?.value || '4', 10));
         const slotCooldown = Math.max(0, parseInt(document.getElementById('modalRouteSlotCooldown')?.value || '50', 10));
         const maxRetries = Math.max(0, parseInt(document.getElementById('modalRouteMaxRetries')?.value || '3', 10));
         const retryMode = document.getElementById('modalRouteRetryMode')?.value || 'immediate';
         const enabled = document.getElementById('modalRouteEnabled')?.checked;
+        const rewritesRes = collectRewriteRows();
+        if (rewritesRes.error) {
+          alert(rewritesRes.error);
+          return;
+        }
+        const requestRewrites = rewritesRes.rules;
 
         if (!name) {
           alert('Please provide a rule name.');
           return;
         }
-        if (!isDefault) {
-          if (!pattern) {
-            alert('Please enter a valid regular expression pattern.');
-            return;
-          }
-          try {
-            new RegExp(pattern);
-          } catch (err) {
-            alert(`Invalid regular expression pattern: ${err.message}`);
-            return;
-          }
+        if (!pattern) {
+          alert('Please enter a valid regular expression pattern.');
+          return;
+        }
+        try {
+          new RegExp(pattern);
+        } catch (err) {
+          alert(`Invalid regular expression pattern: ${err.message}`);
+          return;
         }
         if (excludePattern) {
           try {
@@ -2564,13 +2852,15 @@ const App = (() => {
             ...State.routesConfig.default_route,
             id: 'default',
             name,
-            pattern: '.*',
+            pattern,
+            priority,
             exclude_pattern: excludePattern,
             upstream_url: upstream,
             api_key: apiKey,
             max_concurrent: maxConcurrent,
             slot_cooldown_ms: slotCooldown,
             retry_policy: retryPolicy,
+            request_rewrites: requestRewrites,
             enabled: enabled,
             is_default: true
           };
@@ -2597,6 +2887,7 @@ const App = (() => {
                 max_concurrent: maxConcurrent,
                 slot_cooldown_ms: slotCooldown,
                 retry_policy: retryPolicy,
+                request_rewrites: requestRewrites,
                 enabled
               };
             }
@@ -2613,6 +2904,7 @@ const App = (() => {
               max_concurrent: maxConcurrent,
               slot_cooldown_ms: slotCooldown,
               retry_policy: retryPolicy,
+              request_rewrites: requestRewrites,
               enabled
             };
             State.routesConfig.routes.push(newRule);

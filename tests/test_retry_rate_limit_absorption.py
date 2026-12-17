@@ -60,6 +60,9 @@ class TestRateLimitAbsorptionE2E(AioHTTPTestCase):
             "default_route": {
                 "name": "Institutional Provider (No Retry)",
                 "upstream_url": f"http://127.0.0.1:{self.mock_server.port}/v1",
+                # The default is an ordinary '.*' route; exclude the families owned by dedicated routes
+                # so their retry-exhaustion scenarios are not rescued by cascading to the default.
+                "exclude_pattern": r"^(open-free|body-limit|api-limit)/",
                 "max_concurrent": 4,
                 "retry_policy": {
                     "enabled": False,

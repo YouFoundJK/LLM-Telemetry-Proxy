@@ -214,8 +214,14 @@ class ProcessSampler:
 def fetch_proxy_metrics(host: str = "127.0.0.1", port: int = 9090) -> Dict[str, Any]:
     """Fetch health and token budget metrics directly from the proxy gateway."""
     url = f"http://{host}:{port}/health"
+    headers = {"User-Agent": "BenchmarkMonitor/1.0"}
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "BenchmarkMonitor/1.0"})
+        from proxy.proxy_auth import proxy_auth_headers
+        headers.update(proxy_auth_headers())
+    except Exception:
+        pass
+    try:
+        req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=1.5) as resp:
             if resp.status == 200:
                 data = json.loads(resp.read().decode("utf-8"))

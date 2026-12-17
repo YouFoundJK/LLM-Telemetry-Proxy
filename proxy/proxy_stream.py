@@ -32,8 +32,10 @@ except ImportError:
 
 try:
     from proxy.model_router import calculate_retry_delay
+    from proxy.env_secrets import redact_secrets
 except ImportError:
     from model_router import calculate_retry_delay
+    from env_secrets import redact_secrets
 
 from proxy.telemetry_db import (
     log_call,
@@ -221,6 +223,7 @@ async def handle_streaming_upstream(
     server_model: Any,
     tlog_fn: Any,
     total_timeout: Optional[float] = None,
+    extra_headers: Optional[Dict[str, str]] = None,
 ) -> Tuple[Optional[web.StreamResponse], bool, float, Optional[str]]:
     """
     Handles streaming responses with deferred client handshake and retry sniff detection.
@@ -374,6 +377,8 @@ async def handle_streaming_upstream(
         "X-Proxy-Retries-Attempted": str(attempt),
         "X-Proxy-Rate-Limit-Absorbed": "1" if attempt > 0 else "0",
     }
+    if extra_headers:
+        stream_headers.update(extra_headers)
     response = web.StreamResponse(
         status=upstream_resp.status,
         headers=stream_headers,
@@ -488,7 +493,7 @@ async def handle_streaming_upstream(
     if stream_error and not client_disconnected:
         try:
             err_code = 504 if isinstance(stream_error, asyncio.TimeoutError) else 502
-            err_msg = str(stream_error).strip() or type(stream_error).__name__
+            err_msg = redact_secrets(str(stream_error).strip()) or type(stream_error).__name__
             sse_err = json_dumps({
                 "error": {
                     "message": f"Upstream stream error: {err_msg}",
@@ -563,7 +568,7 @@ async def handle_streaming_upstream(
         try:
             _token_budget.record_and_check(input_tokens or 0, output_tokens or 0)
         except Exception as b_err:
-            print(f"[telemetry] token budget record error: {b_err}", file=sys.stderr)
+            print(f"[telemetry] token budget record error: {redact_secrets(str(b_err))}", file=sys.stderr)
 
         t_total = (time.monotonic() - t_start) * 1000
         if t_first_byte is None:
@@ -612,6 +617,6 @@ async def handle_streaming_upstream(
             if payload_inspector._raw_subscribers:
                 asyncio.create_task(payload_inspector.broadcast_raw_payload(raw_record))
     except Exception as tel_err:
-        print(f"[telemetry] streaming telemetry error: {tel_err}", file=sys.stderr)
+        print(f"[telemetry] streaming telemetry error: {redact_secrets(str(tel_err))}", file=sys.stderr)
 
     return response, False, 0.0, None

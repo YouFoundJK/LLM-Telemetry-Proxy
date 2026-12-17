@@ -21,6 +21,22 @@ from typing import Optional, Dict, Any, Tuple
 
 import aiohttp
 
+try:
+    from proxy.proxy_auth import proxy_auth_headers
+    from proxy.env_secrets import EnvSecretStore, redact_secrets, register_secret, _is_secret_var_name
+except ImportError:
+    try:
+        from proxy_auth import proxy_auth_headers
+        from env_secrets import EnvSecretStore, redact_secrets, register_secret, _is_secret_var_name
+    except ImportError:
+        def proxy_auth_headers(env_file=None):
+            return {}
+        def redact_secrets(text):
+            return text
+        EnvSecretStore = None
+        register_secret = lambda s: None
+        _is_secret_var_name = lambda n: False
+
 def resolve_repo_root(start_file: Optional[Path] = None) -> Path:
     """Accurately locate the repository root under Python and Nuitka standalone binary execution."""
     for env_key in ("LLM_PROXY_REPO_ROOT", "REPO_ROOT"):
@@ -387,7 +403,7 @@ class ProxyManager:
         # Attempt to ping /health endpoint if running or port provided
         health_url = f"http://127.0.0.1:{active_port}/health"
         try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=1.5)) as session:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=1.5), headers=proxy_auth_headers()) as session:
                 async with session.get(health_url) as resp:
                     if resp.status == 200:
                         health_data = await resp.json()
@@ -648,11 +664,17 @@ class ProxyManager:
             with open(log_file, "r", encoding="utf-8", errors="replace") as f:
                 all_lines = f.readlines()
 
+            if EnvSecretStore is not None:
+                env_path = Path(os.environ["LLM_PROXY_ENV_FILE"]) if os.environ.get("LLM_PROXY_ENV_FILE") else (REPO_ROOT / ".env")
+                EnvSecretStore(env_path)._read_file()
+            for ek, ev in os.environ.items():
+                if _is_secret_var_name(ek):
+                    register_secret(ev)
             tail_lines = all_lines[-lines:] if len(all_lines) > lines else all_lines
             return {
                 "exists": True,
                 "path": str(log_file),
-                "logs": "".join(tail_lines),
+                "logs": redact_secrets("".join(tail_lines)),
                 "total_lines": len(all_lines),
                 "returned_lines": len(tail_lines),
             }

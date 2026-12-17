@@ -44,6 +44,9 @@ PROXY_MODULES = [
     REPO_ROOT / "proxy" / "fast_json.py",
     REPO_ROOT / "proxy" / "telemetry_db.py",
     REPO_ROOT / "proxy" / "payload_inspector.py",
+    REPO_ROOT / "proxy" / "env_secrets.py",
+    REPO_ROOT / "proxy" / "request_rewriter.py",
+    REPO_ROOT / "proxy" / "proxy_auth.py",
 ]
 
 DASHBOARD_MODULES = [

@@ -57,7 +57,8 @@ class TestDynamicCascadeLogic(unittest.TestCase):
             })
 
             candidates = self.router.resolve_chain("model-test")
-            self.assertEqual(len(candidates), 4)
+            # 4 equal-priority routes + default route (prio 0) as spillover tier
+            self.assertEqual(len(candidates), 5)
 
             # Simulate 6 requests where Route 1 fails and cascades to the remaining candidates
             cascade_destinations = []
@@ -102,7 +103,8 @@ class TestDynamicCascadeLogic(unittest.TestCase):
             # Both Prio 100 routes failed
             attempted = {"t100_a", "t100_b"}
             remaining = [c for c in candidates if c.route_id not in attempted]
-            self.assertEqual(len(remaining), 2)
+            # Prio 50 A/B + default route (prio 0) below them
+            self.assertEqual(len(remaining), 3)
 
             destinations = []
             for _ in range(4):
@@ -131,7 +133,8 @@ class TestDynamicCascadeLogic(unittest.TestCase):
             })
 
             candidates = self.router.resolve_chain("stealth/union-alpha")
-            self.assertEqual(len(candidates), 2)
+            # or1 + tr1 at prio 100, default route at prio 0
+            self.assertEqual(len(candidates), 3)
 
             # Mark OpenRouter 1 as cooling down (daily limit exceeded)
             self.router.mark_route_cooldown("or1", seconds=30.0, reason="Daily quota exceeded")

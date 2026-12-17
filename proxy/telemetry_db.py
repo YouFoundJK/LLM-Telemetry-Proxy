@@ -20,8 +20,10 @@ import aiohttp
 
 try:
     from proxy.repo_paths import resolve_repo_root, REPO_ROOT
+    from proxy.env_secrets import redact_secrets
 except ImportError:
     from repo_paths import resolve_repo_root, REPO_ROOT
+    from env_secrets import redact_secrets
 
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -463,6 +465,9 @@ def log_call(model, endpoint, input_tokens, output_tokens,
              route_name=None, upstream_url=None,
              retries_attempted=0, absorbed_429=0):
     model = resolve_canonical_model(model)
+    endpoint = redact_secrets(endpoint)
+    error = redact_secrets(error)
+    upstream_url = redact_secrets(upstream_url)
     full_cols = [
         "timestamp", "model", "endpoint", "input_tokens", "output_tokens",
         "ttfb_ms", "total_ms", "tokens_per_s", "server_running", "server_tok_s",
@@ -492,6 +497,9 @@ def log_proxy_call(endpoint, method, call_type, model, status_code, error, logge
                    route_name=None, upstream_url=None,
                    retries_attempted=0, absorbed_429=0):
     model = resolve_canonical_model(model)
+    endpoint = redact_secrets(endpoint)
+    error = redact_secrets(error)
+    upstream_url = redact_secrets(upstream_url)
     full_cols = [
         "timestamp", "endpoint", "method", "call_type", "model", "status_code",
         "error", "logged", "ttfb_ms", "total_ms", "calls_count",
@@ -613,7 +621,7 @@ async def fetch_server_load(model_hint=None):
                     _load_cache["data"] = data
                     _load_cache["ts"] = time.time()
                 except Exception as e:
-                    print(f"[telemetry] status API fetch failed: {e}", file=sys.stderr)
+                    print(f"[telemetry] status API fetch failed: {redact_secrets(str(e))}", file=sys.stderr)
                     return None, None, None
 
     if not data:

@@ -273,7 +273,7 @@ class TestModelRouterUnit(unittest.TestCase):
         asyncio.run(run_test())
 
     def test_resolve_chain_multi_priority_order(self):
-        """Verify multiple rules with identical regex patterns are sorted by priority descending, with default at end."""
+        """Verify matching rules are sorted by priority descending; the default route (prio 0, '.*') is an ordinary member at the end."""
         self.router.update_from_dict({
             "default_route": {"name": "Default Route", "upstream_url": "https://default.ai/v1"},
             "routes": [
@@ -283,7 +283,8 @@ class TestModelRouterUnit(unittest.TestCase):
             ]
         })
         chain = self.router.resolve_chain("shared/model:v1")
-        self.assertEqual(len(chain), 3)
+        self.assertEqual(len(chain), 4)
+        self.assertTrue(chain[3].is_default)
         self.assertEqual(chain[0].route_name, "Route High")
         self.assertEqual(chain[0].upstream_url, "https://high.ai/v1")
         self.assertEqual(chain[1].route_name, "Route Mid")
@@ -431,7 +432,9 @@ class TestModelRouterUnit(unittest.TestCase):
                 ]
             })
             candidates = self.router.resolve_chain("glm-5.3-free")
-            self.assertEqual(len(candidates), 4)
+            # 4 TokenRouters at prio 100 + the default route (pattern '.*', prio 0) as lower tier
+            self.assertEqual(len(candidates), 5)
+            self.assertTrue(candidates[-1].is_default)
 
             # 4 sequential requests must distribute 1 to each of the 4 routes
             admitted_routes = []
@@ -503,7 +506,8 @@ class TestModelRouterUnit(unittest.TestCase):
         async def run_test():
             self.router.update_from_dict({
                 "routing_strategy": "balanced",
-                "default_route": {"name": "Default Route", "upstream_url": "https://default.ai/v1"},
+                # Default disabled so only the saturated equal-priority pair is eligible (no spillover tier)
+                "default_route": {"name": "Default Route", "upstream_url": "https://default.ai/v1", "enabled": False},
                 "routes": [
                     {"id": "r1", "name": "Route 1", "pattern": r"^sat.*", "priority": 100, "upstream_url": "https://r1.ai/v1", "max_concurrent": 1},
                     {"id": "r2", "name": "Route 2", "pattern": r"^sat.*", "priority": 100, "upstream_url": "https://r2.ai/v1", "max_concurrent": 1},
@@ -993,10 +997,12 @@ class TestModelRouterEndToEnd(AioHTTPTestCase):
         test_resp = await self.client.post("/v1/routes/test", json={"model": "chain/sample"})
         self.assertEqual(test_resp.status, 200)
         data = await test_resp.json()
-        self.assertEqual(data["matched_routes_count"], 2)
-        self.assertEqual(len(data["candidates"]), 2)
+        # P100, P50, then the default route (prio 0, pattern '.*') as an ordinary lower tier
+        self.assertEqual(data["matched_routes_count"], 3)
+        self.assertEqual(len(data["candidates"]), 3)
         self.assertEqual(data["candidates"][0]["route_name"], "Route Chain P100")
         self.assertEqual(data["candidates"][1]["route_name"], "Route Chain P50")
+        self.assertTrue(data["candidates"][2]["is_default"])
 
     def test_negative_regex_exclusion(self):
         """Verify that negative regex (exclude_pattern) prevents route from triggering even if pattern matches."""

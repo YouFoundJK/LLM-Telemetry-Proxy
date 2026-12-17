@@ -19,6 +19,9 @@ data
 
 # Environment / Local settings
 .env
+.env.*
+*.env
+!.env.example
 .env.local
 .env.*.local
 *.log

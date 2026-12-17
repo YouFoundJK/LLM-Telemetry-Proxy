@@ -608,6 +608,28 @@
               </div>
             </div>
 
+            <!-- Universal Proxy Access Key (Client -> Proxy Auth) -->
+            <div class="proxy-auth-box" style="margin-top: 16px; border-top: 1px solid var(--border); padding-top: 14px;">
+              <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; flex-wrap: wrap; gap: 8px;">
+                <div style="display: flex; align-items: center; gap: 8px;">
+                  <span style="font-weight: 600; font-size: 13px;">🔐 Proxy Access Key (Universal Client Auth)</span>
+                  <span id="proxyAuthStatusBadge" class="badge-tag" style="font-size: 11px; background: rgba(248,81,73,0.12); color: var(--red);">🔓 Open (No Auth)</span>
+                </div>
+                <span style="font-size: 11px; color: var(--text-muted);">Stored in <code>.env</code> (<code>LLM_PROXY_ACCESS_KEYS</code>) &middot; hot-reloaded</span>
+              </div>
+              <div style="display: flex; gap: 6px; align-items: center; flex-wrap: wrap;">
+                <input type="password" id="proxyAccessKeyInput" class="proxy-input monospace-input" style="flex: 1; min-width: 240px;" placeholder="e.g. sk-proxy-... (leave blank for open local access)" autocomplete="off">
+                <button type="button" id="toggleProxyAccessKeyBtn" class="btn-action" style="padding: 4px 10px; font-size: 11px; height: 32px;" title="Show / Hide key">👁️ Show</button>
+                <button type="button" id="copyProxyAccessKeyBtn" class="btn-action" style="padding: 4px 10px; font-size: 11px; height: 32px;" title="Copy key">📋 Copy</button>
+                <button type="button" id="generateProxyAccessKeyBtn" class="btn-action" style="padding: 4px 10px; font-size: 11px; height: 32px;" title="Generate a new high-entropy proxy key">🎲 Generate</button>
+                <button type="button" id="saveProxyAccessKeyBtn" class="btn-action btn-accent" style="padding: 4px 12px; font-size: 11px; font-weight: 600; height: 32px;">💾 Save Key</button>
+                <button type="button" id="clearProxyAccessKeyBtn" class="btn-action" style="padding: 4px 10px; font-size: 11px; height: 32px; color: var(--red);" title="Clear key & disable proxy auth">Clear</button>
+              </div>
+              <div style="font-size: 11px; color: var(--text-muted); margin-top: 5px;">
+                Clients send this single universal key as <code>Authorization: Bearer &lt;key&gt;</code> (<code>OPENAI_API_KEY</code>). The proxy verifies it, strips it, and swaps in each route's upstream API key from <code>.env</code>.
+              </div>
+            </div>
+
             <!-- Dynamic Model Routing Section -->
             <div class="model-routes-container" style="margin-top: 20px; border-top: 1px solid var(--border); padding-top: 16px;">
               <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; flex-wrap: wrap; gap: 8px;">
@@ -622,11 +644,7 @@
                 </div>
                 <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
                   <div style="display: flex; align-items: center; gap: 4px;">
-                    <label for="routesRoutingStrategy" style="font-size: 11px; color: var(--text-muted); margin-bottom: 0; white-space: nowrap;">Strategy:</label>
-                    <select id="routesRoutingStrategy" class="proxy-input" style="height: 26px; font-size: 11px; padding: 2px 6px;" title="Strategy for evaluating candidate routes with equal priority">
-                      <option value="priority">Priority Spillover (Default)</option>
-                      <option value="balanced">Equal-Priority Balanced Pool</option>
-                    </select>
+                    <span class="badge-tag" style="font-size: 10px; background: rgba(88,166,255,0.12); color: var(--accent);" title="Routes (including the default) with the same priority share traffic equally. Higher priorities are tried first; lower priorities only receive spillover.">⚖️ Equal priority = equal pool</span>
                   </div>
                   <button type="button" id="addNewRouteBtn" class="btn-action" style="padding: 4px 10px; font-size: 11px; font-weight: 500; height: 26px;">
                     ➕ Add Model Route
@@ -887,7 +905,7 @@
         </div>
         <div class="modal-body">
           <div id="modalDefaultRouteNotice" class="banner-notice" style="display: none; background: rgba(59, 130, 246, 0.12); border: 1px solid rgba(59, 130, 246, 0.3); border-radius: 6px; padding: 10px 12px; margin-bottom: 12px; font-size: 12px; color: var(--text);">
-            🛡️ <strong>System Default Upstream</strong>: Acts as the base fallback route for all unmatched models. It cannot be deleted, but can be configured with model exclusions, custom concurrency limits, API keys, or frozen (disabled).
+            🛡️ <strong>Default Upstream</strong>: an ordinary route that cannot be deleted. It competes on its own pattern and priority: any route with the <em>same priority</em> shares traffic with it equally. It can be given exclusions, limits, API keys, request rewrites, or frozen (disabled).
           </div>
           <form id="routeForm" onsubmit="return false;" style="display: flex; flex-direction: column; gap: 14px;">
             <input type="hidden" id="modalRouteId" value="">
@@ -931,22 +949,18 @@
               </div>
               <input type="password" id="modalRouteApiKey" class="proxy-input monospace-input" placeholder="e.g. sk-or-v1-... (leave blank to pass through client's key)" autocomplete="off">
               <div style="font-size: 11px; color: var(--text-muted); margin-top: 3px;">
-                If saved, requests matching this pattern will replace the client's API key with this upstream key.
+                If saved, requests on this route replace the client's API key with this upstream key. Keys are stored in the git-ignored <code>.env</code> file (<code id="modalRouteApiKeyEnvName">LLM_PROXY_KEY_…</code>), never in <code>model_routes.json</code>.
               </div>
             </div>
 
             <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
               <div class="proxy-form-group">
                 <label for="modalRoutePriority">Priority <span style="font-size: 10px; color: var(--text-muted);">(Equal = Pool)</span></label>
-                <input type="number" id="modalRoutePriority" class="proxy-input" value="10" min="0" step="1" title="Higher priority rules match first. Rules with equal priority share load in balanced mode.">
+                <input type="number" id="modalRoutePriority" class="proxy-input" value="10" step="1" title="Higher priority routes are tried first. Routes with equal priority (including the default) share load equally.">
               </div>
               <div class="proxy-form-group">
-                <label for="modalRouteStrategy">Strategy Override</label>
-                <select id="modalRouteStrategy" class="proxy-input" style="height: 32px; font-size: 12px;">
-                  <option value="inherit">Inherit Global</option>
-                  <option value="balanced">Balanced Pool (Equal Priority)</option>
-                  <option value="priority">Priority Spillover</option>
-                </select>
+                <label>&nbsp;</label>
+                <div style="font-size: 11px; color: var(--text-muted); line-height: 1.4;">Same priority as another route ⇒ requests are split evenly between them. Lower priority ⇒ spillover only.</div>
               </div>
             </div>
 
@@ -989,6 +1003,22 @@
                   </select>
                   <div style="font-size: 10px; color: var(--text-muted); margin-top: 2px;">Immediate for free open providers</div>
                 </div>
+              </div>
+            </div>
+
+            <!-- Per-route Request Rewrites -->
+            <div style="margin-top: 12px; border-top: 1px solid var(--border); padding-top: 10px;">
+              <div style="font-weight: 600; font-size: 12px; margin-bottom: 6px; display: flex; align-items: center; justify-content: space-between; gap: 6px;">
+                <span>🧩 Request Rewrites <span style="font-weight: normal; font-size: 11px; color: var(--text-muted);">(this route only; other routes are untouched)</span></span>
+                <button type="button" id="addRewriteRuleBtn" class="btn-action" style="padding: 2px 8px; font-size: 11px; height: 22px;">➕ Add rule</button>
+              </div>
+              <div id="modalRewritesList" style="display: flex; flex-direction: column; gap: 6px;"></div>
+              <div style="font-size: 10px; color: var(--text-muted); margin-top: 6px; line-height: 1.45;">
+                <strong>allow</strong>: pass through LiteLLM (<code>allowed_openai_params</code>) ·
+                <strong>rename</strong>: move to another key (dotted paths ok) ·
+                <strong>map values</strong>: e.g. <code>minimal=low, xhigh=high</code> ·
+                <strong>set</strong>: force a JSON value ·
+                <strong>drop</strong>: remove. <span class="badge-tag" style="font-size: 9px; background: rgba(210,153,34,0.18); color: #d29922;">AUTO</span> rules were learned after a failed request was repaired and succeeded.
               </div>
             </div>
 

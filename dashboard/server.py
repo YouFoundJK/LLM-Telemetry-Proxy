@@ -78,12 +78,14 @@ if str(REPO_ROOT / "proxy") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "proxy"))
 
 try:
-    from proxy.model_router import ModelRouter
+    from proxy.model_router import ModelRouter, mask_api_key, _looks_masked
 except ImportError:
     try:
-        from model_router import ModelRouter
+        from model_router import ModelRouter, mask_api_key, _looks_masked
     except ImportError:
         ModelRouter = None
+        mask_api_key = lambda k: "***" if k else None
+        _looks_masked = lambda v: False
 
 try:
     from proxy.fast_json import json_loads, json_dumps, json_dumps_bytes
@@ -98,6 +100,42 @@ try:
     from proxy_manager import ProxyManager
 except ImportError:
     from dashboard.proxy_manager import ProxyManager
+
+try:
+    from proxy.proxy_auth import (
+        proxy_auth_headers, ACCESS_KEYS_ENV, ACCESS_KEY_ALIAS_ENV, MIN_KEY_LENGTH,
+        parse_access_keys, generate_proxy_access_key,
+    )
+    from proxy.env_secrets import EnvSecretStore, default_env_path_for, redact_secrets
+except ImportError:
+    try:
+        from proxy_auth import (
+            proxy_auth_headers, ACCESS_KEYS_ENV, ACCESS_KEY_ALIAS_ENV, MIN_KEY_LENGTH,
+            parse_access_keys, generate_proxy_access_key,
+        )
+        from env_secrets import EnvSecretStore, default_env_path_for, redact_secrets
+    except ImportError:
+        ACCESS_KEYS_ENV = "LLM_PROXY_ACCESS_KEYS"
+        ACCESS_KEY_ALIAS_ENV = "LLM_PROXY_API_KEY"
+        MIN_KEY_LENGTH = 16
+        def proxy_auth_headers(env_file=None):
+            return {}
+        def parse_access_keys(raw):
+            return []
+        def generate_proxy_access_key():
+            return ""
+        EnvSecretStore = None
+        default_env_path_for = lambda p: None
+        redact_secrets = lambda x: x
+
+
+def _proxy_headers() -> Dict[str, str]:
+    """Credentials the dashboard presents to the local proxy (LLM_PROXY_ACCESS_KEYS in .env)."""
+    try:
+        env_path = default_env_path_for(get_routes_config_path()) if default_env_path_for else None
+        return proxy_auth_headers(env_file=env_path)
+    except Exception:
+        return {}
 
 try:
     from proxy.telemetry_db import init_db
@@ -1196,7 +1234,7 @@ async def handle_proxy_routes_get(request: web.Request) -> web.Response:
     router = ModelRouter(config_path=config_path) if ModelRouter else None
     if not router:
         return web.json_response({"error": "ModelRouter not initialized"}, status=500)
-    return web.json_response(router.to_dict())
+    return web.json_response(router.to_dict(mask_keys=True))
 
 
 async def handle_proxy_routes_save(request: web.Request) -> web.Response:
@@ -1221,18 +1259,18 @@ async def handle_proxy_routes_save(request: web.Request) -> web.Response:
             proxy_port = proxy_status.get("port", 9090)
             try:
                 timeout = aiohttp.ClientTimeout(total=2.0)
-                async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with aiohttp.ClientSession(timeout=timeout, headers=_proxy_headers()) as session:
                     async with session.post(f"http://127.0.0.1:{proxy_port}/v1/routes", json=data) as resp:
                         if resp.status == 200:
                             proxy_synced = True
             except Exception as sync_err:
-                print(f"[dashboard] Warning: hot-syncing routes to running proxy failed: {sync_err}", file=sys.stderr)
+                print(f"[dashboard] Warning: hot-syncing routes to running proxy failed: {redact_secrets(str(sync_err))}", file=sys.stderr)
 
         return web.json_response({
             "success": True,
             "message": "Model routing configuration saved successfully",
             "proxy_synced": proxy_synced,
-            "config": router.to_dict(),
+            "config": router.to_dict(mask_keys=True),
         })
     except Exception as e:
         return web.json_response({"error": str(e)}, status=400)
@@ -1287,6 +1325,99 @@ async def handle_proxy_routes_test(request: web.Request) -> web.Response:
         return web.json_response({"error": str(e)}, status=400)
 
 
+def _proxy_auth_store():
+    env_path = default_env_path_for(get_routes_config_path()) if default_env_path_for else None
+    store = EnvSecretStore(env_path) if EnvSecretStore else None
+    return store, env_path
+
+
+def _get_proxy_auth_status() -> Dict[str, Any]:
+    store, env_path = _proxy_auth_store()
+    raw = (store.get(ACCESS_KEYS_ENV) or store.get(ACCESS_KEY_ALIAS_ENV) or "") if store else ""
+    parsed = parse_access_keys(raw)
+    return {
+        "enabled": bool(parsed),
+        "keys_count": len(parsed),
+        "labels": [lbl for lbl, _ in parsed],
+        "masked_key": mask_api_key(parsed[0][1]) if parsed else None,
+        "env_var": ACCESS_KEYS_ENV,
+        "env_file": str(env_path) if env_path else None,
+    }
+
+
+async def handle_proxy_auth_get(request: web.Request) -> web.Response:
+    """GET /api/proxy/auth — get Universal Proxy Access Key status (masked)."""
+    return web.json_response(_get_proxy_auth_status())
+
+
+async def handle_proxy_auth_save(request: web.Request) -> web.Response:
+    """POST /api/proxy/auth — generate, set, or clear the Universal Proxy Access Key in .env."""
+    try:
+        data = await request.json() if request.can_read_body else {}
+        if not isinstance(data, dict):
+            return web.json_response({"success": False, "error": "Expected JSON object"}, status=400)
+        store, _ = _proxy_auth_store()
+        if not store or not store.path:
+            return web.json_response({"success": False, "error": ".env store not configured"}, status=500)
+
+        if data.get("generate"):
+            new_key = generate_proxy_access_key()
+            if not store.set(ACCESS_KEYS_ENV, new_key):
+                return web.json_response({"success": False, "error": "Failed to write .env"}, status=500)
+            return web.json_response({
+                "success": True,
+                **_get_proxy_auth_status(),
+                "generated_key": new_key,
+                "message": "New proxy access key generated and saved to .env.",
+            })
+
+        raw_in = str(data.get("access_key") or "").strip()
+        if not raw_in:
+            store.delete(ACCESS_KEYS_ENV)
+            msg = "Proxy authentication disabled."
+            if os.environ.get(ACCESS_KEYS_ENV) or os.environ.get(ACCESS_KEY_ALIAS_ENV):
+                msg += f" Note: {ACCESS_KEYS_ENV} is still set in the process environment."
+            return web.json_response({"success": True, **_get_proxy_auth_status(), "message": msg})
+
+        if _looks_masked(raw_in):
+            return web.json_response({
+                "success": True,
+                **_get_proxy_auth_status(),
+                "message": "Existing proxy access key preserved.",
+            })
+
+        entries = [x.strip() for x in raw_in.split(",") if x.strip()]
+        parsed = parse_access_keys(raw_in)
+        if not entries or len(parsed) != len(entries):
+            return web.json_response({
+                "success": False,
+                "error": f"Proxy access key must be at least {MIN_KEY_LENGTH} characters long.",
+            }, status=400)
+
+        if not store.set(ACCESS_KEYS_ENV, raw_in):
+            return web.json_response({"success": False, "error": "Failed to write .env"}, status=500)
+        return web.json_response({
+            "success": True,
+            **_get_proxy_auth_status(),
+            "message": "Proxy access key saved to .env.",
+        })
+    except Exception as e:
+        return web.json_response({"success": False, "error": str(e)}, status=400)
+
+
+async def handle_proxy_route_reset_cooldown(request: web.Request) -> web.Response:
+    """POST /api/proxy/routes/{id}/reset-cooldown — forward circuit reset to live proxy with auth."""
+    route_id = request.match_info.get("id", "")
+    proxy_port = get_active_proxy_port()
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2.0), headers=_proxy_headers()) as session:
+            async with session.post(f"http://127.0.0.1:{proxy_port}/v1/routes/{urllib.parse.quote(route_id, safe='')}/reset-cooldown") as resp:
+                body = await resp.json()
+                return web.json_response(body, status=resp.status)
+    except Exception as e:
+        return web.json_response({"success": False, "error": f"Proxy unreachable: {e}"}, status=502)
+
+
 async def handle_control_panel_bundle(request: web.Request) -> web.Response:
     """GET /api/control-panel/bundle — returns unified proxy status, health, routes, logs, and raw-log status in ONE request."""
     port_str = request.query.get("port")
@@ -1318,7 +1449,7 @@ async def handle_control_panel_bundle(request: web.Request) -> web.Response:
     # 3. Routes config
     config_path = get_routes_config_path()
     router = ModelRouter(config_path=config_path) if ModelRouter else None
-    routes_data = router.to_dict() if router else {}
+    routes_data = router.to_dict(mask_keys=True) if router else {}
 
     # 4. Raw log status
     logger_file = get_logger_file_path()
@@ -1349,6 +1480,7 @@ async def handle_control_panel_bundle(request: web.Request) -> web.Response:
         "routes": routes_data,
         "raw_log_status": raw_log_data,
         "proxy_logs": proxy_logs_data,
+        "proxy_auth": _get_proxy_auth_status(),
     })
 
 
@@ -1374,7 +1506,7 @@ async def handle_dashboard_bundle(request: web.Request) -> web.Response:
 
     config_path = get_routes_config_path()
     router = ModelRouter(config_path=config_path) if ModelRouter else None
-    routes_data = router.to_dict() if router else {}
+    routes_data = router.to_dict(mask_keys=True) if router else {}
 
     return web.json_response({
         "model_mapping": mapping,
@@ -1484,7 +1616,7 @@ async def handle_raw_log_status(request: web.Request) -> web.Response:
     proxy_status = None
     proxy_port = get_active_proxy_port()
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=1.0)) as session:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=1.0), headers=_proxy_headers()) as session:
             async with session.get(f"http://127.0.0.1:{proxy_port}/v1/raw-log/status") as resp:
                 if resp.status == 200:
                     proxy_status = await resp.json()
@@ -1520,7 +1652,7 @@ async def handle_raw_log_toggle(request: web.Request) -> web.Response:
 
     proxy_port = get_active_proxy_port()
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2.0)) as session:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2.0), headers=_proxy_headers()) as session:
             async with session.post(f"http://127.0.0.1:{proxy_port}/v1/raw-log/toggle", json=data) as resp:
                 if resp.status == 200:
                     res_data = await resp.json()
@@ -1558,7 +1690,7 @@ async def handle_raw_log_clear(request: web.Request) -> web.Response:
             with open(logger_file, "w", encoding="utf-8") as f:
                 f.truncate(0)
         try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=1.0)) as session:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=1.0), headers=_proxy_headers()) as session:
                 await session.post(f"http://127.0.0.1:{proxy_port}/v1/raw-log/clear")
         except Exception:
             pass
@@ -1586,7 +1718,7 @@ async def handle_raw_log_stream(request: web.Request) -> web.StreamResponse:
     proxy_url = f"http://127.0.0.1:{proxy_port}/v1/raw-log/stream"
     try:
         timeout = aiohttp.ClientTimeout(total=None)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with aiohttp.ClientSession(timeout=timeout, headers=_proxy_headers()) as session:
             async with session.get(proxy_url) as proxy_resp:
                 if proxy_resp.status != 200:
                     await response.write(b"event: error\ndata: {\"error\": \"Proxy SSE unavailable\"}\n\n")
@@ -1663,6 +1795,10 @@ def create_app():
     app.router.add_get("/api/proxy/routes", handle_proxy_routes_get)
     app.router.add_post("/api/proxy/routes", handle_proxy_routes_save)
     app.router.add_post("/api/proxy/routes/test", handle_proxy_routes_test)
+    app.router.add_post("/api/proxy/routes/{id}/reset-cooldown", handle_proxy_route_reset_cooldown)
+    app.router.add_post("/v1/routes/{id}/reset-cooldown", handle_proxy_route_reset_cooldown)
+    app.router.add_get("/api/proxy/auth", handle_proxy_auth_get)
+    app.router.add_post("/api/proxy/auth", handle_proxy_auth_save)
     app.router.add_post("/api/db/compress", handle_db_compress)
 
     # Raw Payload Log & Inspector routes

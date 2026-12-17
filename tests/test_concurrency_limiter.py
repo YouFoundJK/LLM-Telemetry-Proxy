@@ -19,6 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 import proxy.llm_telemetry_proxy as proxy_mod
+from proxy.model_router import ModelRouter
 from proxy.llm_telemetry_proxy import (
     UpstreamConcurrencyLimiter,
     create_app as create_proxy_app,
@@ -239,6 +240,10 @@ class TestProxyRateLimitingIntegration(AioHTTPTestCase):
         self.mock_server = TestServer(self.mock_upstream_app)
         await self.mock_server.start_server()
 
+        # Isolate router & proxy authenticator from real data/model_routes.json and .env
+        self.orig_router = proxy_mod._model_router
+        proxy_mod._model_router = ModelRouter(config_path=Path(self.tmp_dir.name) / "model_routes.json")
+
         # Point proxy to mock upstream
         self.orig_upstream = proxy_mod.UPSTREAM
         proxy_mod.UPSTREAM = str(self.mock_server.make_url("/v1"))
@@ -251,6 +256,7 @@ class TestProxyRateLimitingIntegration(AioHTTPTestCase):
     async def tearDownAsync(self):
         proxy_mod.UPSTREAM = self.orig_upstream
         proxy_mod.DB_PATH = self.orig_db
+        proxy_mod._model_router = self.orig_router
         await self.mock_server.close()
         try:
             self.tmp_dir.cleanup()

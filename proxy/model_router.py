@@ -14,12 +14,20 @@ import os
 import random
 import re
 import sys
+import threading
 import time
 import uuid
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+try:
+    from proxy.env_secrets import EnvSecretStore, default_env_path_for, route_key_env_name, is_valid_env_name, MANAGED_KEY_PREFIX, register_secret, redact_secrets
+    from proxy.request_rewriter import normalize_rewrites, compile_rewriter, rule_signature, stamp_learned
+except ImportError:  # pragma: no cover - flat-module execution
+    from env_secrets import EnvSecretStore, default_env_path_for, route_key_env_name, is_valid_env_name, MANAGED_KEY_PREFIX, register_secret, redact_secrets
+    from request_rewriter import normalize_rewrites, compile_rewriter, rule_signature, stamp_learned
 
 DEFAULT_UPSTREAM_URL = "https://llm.ai.e-infra.cz/v1"
 
@@ -265,6 +273,13 @@ def mask_api_key(key: Optional[str]) -> Optional[str]:
     if len(key_str) > 10:
         return f"{key_str[:4]}...{key_str[-4:]}"
     return "***"
+
+
+_MASKED_KEY_RE = re.compile(r"^(?:.{4}\.\.\..{4}|\*\*\*)$")
+
+
+def _looks_masked(value: Optional[str]) -> bool:
+    return bool(value) and bool(_MASKED_KEY_RE.match(str(value).strip()))
 
 
 def apply_upstream_api_key(headers: Dict[str, Any], api_key: Optional[str]) -> Dict[str, Any]:
@@ -599,12 +614,20 @@ class ModelRouteRule:
         strategy: str = "inherit",
         exclude_pattern: Optional[str] = None,
         is_default: bool = False,
+        api_key_env: Optional[str] = None,
+        request_rewrites: Optional[List[Dict[str, Any]]] = None,
     ):
         self.id = str(id) if id else f"route_{uuid.uuid4().hex[:8]}"
+        self.api_key_env = str(api_key_env).strip() if is_valid_env_name(api_key_env) else None
+        self.request_rewrites: List[Dict[str, Any]] = normalize_rewrites(request_rewrites)
+        self.rewriter = compile_rewriter(self.request_rewrites)
         self.name = str(name).strip() if name else "Custom Route"
         self.pattern = str(pattern).strip() if pattern is not None else ".*"
         self.upstream_url = str(upstream_url).strip().rstrip("/")
         self.api_key = str(api_key).strip() if api_key and str(api_key).strip() else None
+        register_secret(self.api_key)
+        self._secret_dirty: bool = bool(self.api_key and not self.api_key_env)
+        self._unsupported_models: Dict[str, float] = {}
         self.enabled = bool(enabled)
         self.priority = int(priority)
         self.strategy = str(strategy).strip().lower() if strategy else "inherit"
@@ -640,7 +663,19 @@ class ModelRouteRule:
         self._compile_regex()
 
     def set_tlog(self, fn: Optional[Any]):
-        self._tlog_fn = fn
+        self._tlog_fn = (lambda msg: fn(redact_secrets(str(msg)))) if fn else None
+
+    def set_rewrites(self, rules: Optional[List[Dict[str, Any]]]):
+        """Replace this route's request rewrite rules and recompile the hot-path rewriter."""
+        self.request_rewrites = normalize_rewrites(rules)
+        self.rewriter = compile_rewriter(self.request_rewrites)
+
+    def is_catch_all(self) -> bool:
+        return not self.pattern or self.pattern == ".*"
+
+    def accepts_modelless(self) -> bool:
+        """Model-less calls (/v1/models, /props) go to enabled catch-all routes."""
+        return self.enabled and self.is_catch_all()
 
     def get_circuit_state(self) -> str:
         """Evaluate circuit breaker state with automatic transition from OPEN to HALF_OPEN upon cooldown expiration."""
@@ -691,7 +726,7 @@ class ModelRouteRule:
         self._circuit_state = "OPEN"
         self._current_cooldown_duration = cooldown
         self._cooldown_until = time.monotonic() + cooldown
-        self._cooldown_reason = reason or "Hard quota limit exceeded"
+        self._cooldown_reason = redact_secrets(str(reason)) if reason else "Hard quota limit exceeded"
         self._canary_in_flight = False
         if getattr(self, "_tlog_fn", None):
             self._tlog_fn(f"[telemetry] [CIRCUIT TRIPPED - QUOTA] route='{self.name}' ({self.id}) hard quota limit reached: '{self._cooldown_reason}'. Cooldown={cooldown:.0f}s. State -> OPEN.")
@@ -711,7 +746,7 @@ class ModelRouteRule:
             self._circuit_state = "OPEN"
             self._current_cooldown_duration = cooldown
             self._cooldown_until = time.monotonic() + cooldown
-            self._cooldown_reason = f"Canary probe failed: {reason}"
+            self._cooldown_reason = f"Canary probe failed: {redact_secrets(str(reason))}"
             self._canary_in_flight = False
             if getattr(self, "_tlog_fn", None):
                 self._tlog_fn(f"[telemetry] [CIRCUIT TRIPPED - CANARY FAILED] route='{self.name}' ({self.id}) canary probe failed: '{reason}'. Cooldown={cooldown:.0f}s. State -> OPEN.")
@@ -722,7 +757,7 @@ class ModelRouteRule:
                 self._circuit_state = "OPEN"
                 self._current_cooldown_duration = cooldown
                 self._cooldown_until = time.monotonic() + cooldown
-                self._cooldown_reason = reason or f"{self._consecutive_failures} consecutive outage failures"
+                self._cooldown_reason = redact_secrets(str(reason)) if reason else f"{self._consecutive_failures} consecutive outage failures"
                 self._canary_in_flight = False
                 if getattr(self, "_tlog_fn", None):
                     self._tlog_fn(f"[telemetry] [CIRCUIT TRIPPED - OUTAGE] route='{self.name}' ({self.id}) reached {self._consecutive_failures} consecutive failures: '{reason}'. Cooldown={cooldown:.0f}s. State -> OPEN.")
@@ -734,11 +769,41 @@ class ModelRouteRule:
         self._circuit_state = "OPEN"
         self._current_cooldown_duration = max(0.001, float(seconds))
         self._cooldown_until = time.monotonic() + self._current_cooldown_duration
-        self._cooldown_reason = str(reason).strip() if reason else "Manual cooldown"
+        self._cooldown_reason = redact_secrets(str(reason).strip()) if reason else "Manual cooldown"
         self._canary_in_flight = False
 
     def reset_circuit(self):
         self.mark_success()
+        self.clear_unsupported_models()
+
+    def mark_model_unsupported(self, model_name: Optional[str], ttl_seconds: float = 1800.0):
+        """Remember for a TTL that this route does not serve ``model_name``."""
+        if not model_name:
+            return
+        key = str(model_name).strip().lower()
+        if not key:
+            return
+        if len(self._unsupported_models) > 512:
+            now = time.monotonic()
+            self._unsupported_models = {k: v for k, v in self._unsupported_models.items() if v > now}
+            if len(self._unsupported_models) > 512:
+                self._unsupported_models.clear()
+        self._unsupported_models[key] = time.monotonic() + max(1.0, float(ttl_seconds))
+
+    def is_model_marked_unsupported(self, model_name: Optional[str]) -> bool:
+        if not model_name or not self._unsupported_models:
+            return False
+        key = str(model_name).strip().lower()
+        exp = self._unsupported_models.get(key)
+        if exp is None:
+            return False
+        if time.monotonic() < exp:
+            return True
+        self._unsupported_models.pop(key, None)
+        return False
+
+    def clear_unsupported_models(self):
+        self._unsupported_models.clear()
 
     def release_canary(self):
         """Release canary in-flight flag without changing circuit state."""
@@ -778,16 +843,18 @@ class ModelRouteRule:
         return bool(self._compiled.search(clean_name))
 
     def to_config_dict(self) -> Dict[str, Any]:
-        """Clean dictionary suitable for persisting to JSON configuration file."""
+        """
+        Clean dictionary suitable for persisting to JSON configuration file.
+        Secrets are NEVER written here: only the env var name (api_key_env) that holds the key.
+        """
         return {
             "id": self.id,
             "name": self.name,
             "pattern": self.pattern,
             "upstream_url": self.upstream_url,
-            "api_key": self.api_key,
+            "api_key_env": self.api_key_env,
             "enabled": self.enabled,
             "priority": self.priority,
-            "strategy": self.strategy,
             "max_concurrent": self.max_concurrent,
             "slot_cooldown_ms": self.slot_cooldown_ms,
             "max_rpm": self.max_rpm,
@@ -796,6 +863,7 @@ class ModelRouteRule:
             "retry_policy": self.retry_policy,
             "circuit_breaker": self.circuit_breaker,
             "exclude_pattern": self.exclude_pattern,
+            "request_rewrites": [dict(r) for r in self.request_rewrites],
             "is_default": self.is_default,
         }
 
@@ -807,10 +875,11 @@ class ModelRouteRule:
             "pattern": self.pattern,
             "upstream_url": self.upstream_url,
             "api_key": mask_api_key(self.api_key) if mask_keys else self.api_key,
+            "api_key_env": self.api_key_env,
             "has_api_key": bool(self.api_key),
             "enabled": self.enabled,
             "priority": self.priority,
-            "strategy": self.strategy,
+            "strategy": "balanced",
             "max_concurrent": self.max_concurrent,
             "slot_cooldown_ms": self.slot_cooldown_ms,
             "max_rpm": self.max_rpm,
@@ -819,6 +888,7 @@ class ModelRouteRule:
             "retry_policy": self.retry_policy,
             "circuit_breaker": self.circuit_breaker,
             "exclude_pattern": self.exclude_pattern,
+            "request_rewrites": [dict(r) for r in self.request_rewrites],
             "is_default": self.is_default,
             "circuit_state": self.get_circuit_state(),
             "is_cooling_down": self.is_cooling_down(),
@@ -834,11 +904,17 @@ class ModelRouter:
     Thread-safe, microsecond-latency model router and per-upstream concurrency limiter.
     """
 
-    def __init__(self, config_path: Optional[Any] = None, tlog_fn: Optional[Any] = None):
+    def __init__(self, config_path: Optional[Any] = None, tlog_fn: Optional[Any] = None, env_path: Optional[Any] = None):
         self.config_path = Path(config_path) if config_path else None
         self._tlog_fn: Optional[Any] = tlog_fn
-        self.routing_strategy = "priority"
+        # Secrets live in a git-ignored .env file; model_routes.json only references them by name.
+        self.env_path = Path(env_path) if env_path else default_env_path_for(self.config_path)
+        self.secrets = EnvSecretStore(self.env_path)
+        self._known_env_names: set = set()
+        self._save_lock = threading.RLock()
+        self.routing_strategy = "balanced"
         self._rr_counter = 0
+        self._rr_counters: Dict[Tuple[Any, ...], int] = {}
         self.default_upstream_url = DEFAULT_UPSTREAM_URL
         self.default_name = "Default Upstream (e-INFRA)"
         self.default_api_key: Optional[str] = None
@@ -882,11 +958,73 @@ class ModelRouter:
             self.load()
 
     def set_tlog(self, fn: Optional[Any]):
-        self._tlog_fn = fn
+        self._tlog_fn = (lambda msg: fn(redact_secrets(str(msg)))) if fn else None
         for rule in self.rules:
             rule.set_tlog(fn)
         if self.default_rule:
             self.default_rule.set_tlog(fn)
+
+    # ── Secrets (.env) ───────────────────────────────────────────────────
+    def _resolve_route_key(self, rdata: Dict[str, Any], route_id: str) -> Tuple[Optional[str], Optional[str], bool, bool]:
+        """
+        Resolve a route's API key from config data.
+        Returns (api_key, api_key_env, needs_migration, secret_dirty).
+        A raw "api_key" found in the JSON is a legacy plaintext secret that must be migrated to .env.
+        """
+        raw = rdata.get("api_key")
+        raw = str(raw).strip() if raw is not None and str(raw).strip() else None
+        env_name = rdata.get("api_key_env")
+        env_name = str(env_name).strip() if is_valid_env_name(env_name) else None
+        if raw:
+            name = env_name or route_key_env_name(route_id)
+            self._known_env_names.add(name)
+            return raw, name, True, True
+        if env_name:
+            self._known_env_names.add(env_name)
+            val = self.secrets.get(env_name)
+            if not val and getattr(self, "_tlog_fn", None):
+                self._tlog_fn(f"[telemetry] [SECRETS] route '{route_id}' references env var '{env_name}' but it is not set in {self.env_path} or the process environment. Client keys will pass through.")
+            return val, env_name, False, False
+        return None, None, False, False
+
+    def _sync_secrets(self, target_secrets: Optional[EnvSecretStore] = None) -> bool:
+        """
+        Write dirty/managed route API keys to the .env file under their env var name and
+        prune managed (LLM_PROXY_KEY_*) entries that no route references anymore.
+        Externally injected os.environ secrets referenced by api_key_env are NOT copied into .env.
+        """
+        store = target_secrets or self.secrets
+        all_rules = [r for r in self.rules if not r.is_default and r.id != "default"]
+        if self.default_rule:
+            all_rules.append(self.default_rule)
+
+        file_keys = store.all_names()
+        updates: Dict[str, Optional[str]] = {}
+        referenced = set()
+        for rule in all_rules:
+            if rule.api_key:
+                if not rule.api_key_env:
+                    rule.api_key_env = route_key_env_name(rule.id)
+                if rule._secret_dirty or (rule.api_key_env in file_keys) or (os.environ.get(rule.api_key_env) != rule.api_key):
+                    updates[rule.api_key_env] = rule.api_key
+            if rule.api_key_env:
+                referenced.add(rule.api_key_env)
+
+        for name in file_keys:
+            # Only prune names this router has itself managed, never unrelated .env entries.
+            if name.startswith(MANAGED_KEY_PREFIX) and name not in referenced and name in self._known_env_names:
+                updates[name] = None
+        self._known_env_names |= referenced
+
+        if not updates:
+            for rule in all_rules:
+                rule._secret_dirty = False
+            return True
+        ok = store.apply(updates)
+        if ok:
+            for rule in all_rules:
+                rule._secret_dirty = False
+        return ok
 
     def load(self, path: Optional[Any] = None) -> bool:
         target_path = Path(path) if path else self.config_path
@@ -897,11 +1035,12 @@ class ModelRouter:
             with open(target_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
 
-            self.routing_strategy = str(data.get("routing_strategy", "priority")).strip().lower()
-            def_route = data.get("default_route", {})
+            # Equal-priority routes are always pooled; the legacy strategy switch is ignored.
+            self.routing_strategy = "balanced"
+            def_route = data.get("default_route", {}) or {}
 
             # Check if routes array contains an explicit default rule
-            routes_data = data.get("routes", [])
+            routes_data = data.get("routes", []) or []
             explicit_def_rule_data = None
             for r in routes_data:
                 if r.get("is_default") or r.get("id") == "default":
@@ -914,15 +1053,20 @@ class ModelRouter:
             else:
                 def_source = def_route
 
+            needs_migration = False
+            def_key, def_key_env, def_migrate, def_dirty = self._resolve_route_key(def_source, "default")
+            needs_migration = needs_migration or def_migrate
+
             self.default_upstream_url = def_source.get("upstream_url", DEFAULT_UPSTREAM_URL).rstrip("/")
             self.default_name = def_source.get("name", "Default Upstream")
-            self.default_api_key = str(def_source["api_key"]).strip() if def_source.get("api_key") else None
+            self.default_api_key = def_key
             self.default_max_concurrent = max(1, int(def_source.get("max_concurrent", 4)))
             self.default_slot_cooldown_ms = max(0, int(def_source.get("slot_cooldown_ms", 50)))
             self.default_max_rpm = int(def_source.get("max_rpm", -1)) if def_source.get("max_rpm") is not None else -1
             self.default_timeout = normalize_timeout(def_source.get("timeout"))
             self.default_fallback_upstream_url = def_source.get("fallback_upstream_url")
             self.default_retry_policy = normalize_retry_policy(def_source.get("retry_policy"))
+            self.default_circuit_breaker = normalize_circuit_breaker(def_source.get("circuit_breaker"))
             def_enabled = bool(def_source.get("enabled", True))
             def_exclude_pattern = def_source.get("exclude_pattern")
             def_priority = int(def_source.get("priority", 0))
@@ -937,20 +1081,22 @@ class ModelRouter:
                 pattern=def_source.get("pattern", ".*"),
                 upstream_url=self.default_upstream_url,
                 api_key=self.default_api_key,
+                api_key_env=def_key_env,
                 enabled=def_enabled,
                 priority=def_priority,
-                strategy=def_source.get("strategy", "inherit"),
                 max_concurrent=self.default_max_concurrent,
                 slot_cooldown_ms=self.default_slot_cooldown_ms,
                 max_rpm=self.default_max_rpm,
                 timeout=self.default_timeout,
                 fallback_upstream_url=self.default_fallback_upstream_url,
                 retry_policy=self.default_retry_policy,
-                circuit_breaker=def_source.get("circuit_breaker"),
+                circuit_breaker=self.default_circuit_breaker,
                 limiter=self.default_limiter,
                 exclude_pattern=def_exclude_pattern,
+                request_rewrites=def_source.get("request_rewrites"),
                 is_default=True,
             )
+            self.default_rule._secret_dirty = def_dirty
 
             existing_rules_map = {r.id: r for r in self.rules}
             loaded_rules = []
@@ -958,16 +1104,19 @@ class ModelRouter:
                 r_id = r.get("id")
                 if r_id == "default" or r.get("is_default"):
                     continue
-                existing = existing_rules_map.get(r_id) if r_id else None
+                r_id = r_id or f"route_{uuid.uuid4().hex[:8]}"
+                existing = existing_rules_map.get(r_id)
+                key_val, key_env, migrate, dirty = self._resolve_route_key(r, r_id)
+                needs_migration = needs_migration or migrate
                 rule = ModelRouteRule(
                     id=r_id,
                     name=r.get("name", ""),
                     pattern=r.get("pattern", ""),
                     upstream_url=r.get("upstream_url", DEFAULT_UPSTREAM_URL),
-                    api_key=r.get("api_key"),
+                    api_key=key_val,
+                    api_key_env=key_env,
                     enabled=r.get("enabled", True),
                     priority=r.get("priority", 10),
-                    strategy=r.get("strategy", "inherit"),
                     max_concurrent=r.get("max_concurrent", 4),
                     slot_cooldown_ms=r.get("slot_cooldown_ms", 50),
                     max_rpm=r.get("max_rpm", -1),
@@ -976,9 +1125,11 @@ class ModelRouter:
                     retry_policy=r.get("retry_policy"),
                     circuit_breaker=r.get("circuit_breaker"),
                     exclude_pattern=r.get("exclude_pattern"),
+                    request_rewrites=r.get("request_rewrites"),
                     limiter=existing.limiter if existing else None,
                     is_default=False,
                 )
+                rule._secret_dirty = dirty
                 loaded_rules.append(rule)
 
             loaded_rules.sort(key=lambda x: x.priority, reverse=True)
@@ -989,74 +1140,146 @@ class ModelRouter:
                 self.default_rule.set_tlog(self._tlog_fn)
             if getattr(self, "_tlog_fn", None):
                 self._tlog_fn(f"[telemetry] [CONFIG RELOAD] Routes loaded from {target_path.name}: {len(self.rules)} rules active, default route='{self.default_name}' ({self.default_upstream_url})")
+
+            if needs_migration and target_path == self.config_path:
+                # Move plaintext keys out of the JSON into the git-ignored .env file.
+                if self.save():
+                    msg = f"[telemetry] [SECRETS MIGRATED] Plaintext API keys moved from {target_path.name} to {self.env_path} (JSON now stores only env var names)."
+                    if getattr(self, "_tlog_fn", None):
+                        self._tlog_fn(msg)
+                    else:
+                        print(msg, file=sys.stderr)
             return True
         except Exception as e:
             print(f"[ModelRouter] Error loading configuration from {target_path}: {e}", file=sys.stderr)
             return False
 
     def save(self, path: Optional[Path] = None) -> bool:
-        target_path = path or self.config_path
+        target_path = Path(path) if path else self.config_path
         if not target_path:
             return False
 
-        def_dict = self.default_rule.to_config_dict() if self.default_rule else {
-            "id": "default",
-            "name": self.default_name,
-            "pattern": ".*",
-            "upstream_url": self.default_upstream_url,
-            "api_key": self.default_api_key,
-            "enabled": True,
-            "priority": 0,
-            "strategy": "inherit",
-            "max_concurrent": self.default_max_concurrent,
-            "slot_cooldown_ms": self.default_slot_cooldown_ms,
-            "max_rpm": self.default_max_rpm,
-            "timeout": self.default_timeout,
-            "fallback_upstream_url": self.default_fallback_upstream_url,
-            "retry_policy": self.default_retry_policy,
-            "exclude_pattern": None,
-            "is_default": True,
-        }
-
-        data = {
-            "routing_strategy": self.routing_strategy,
-            "default_route": def_dict,
-            "routes": [r.to_config_dict() for r in self.rules if not r.is_default and r.id != "default"],
-        }
-
-        try:
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            temp_path = target_path.with_name(f"{target_path.stem}.tmp_{os.getpid()}_{time.time_ns()}.json")
-            with open(temp_path, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2)
-
-            try:
-                os.replace(temp_path, target_path)
-            except Exception:
-                # Direct write fallback if os.replace encounters Windows file lock issues
-                with open(target_path, "w", encoding="utf-8") as f:
-                    json.dump(data, f, indent=2)
-                try:
-                    if temp_path.exists():
-                        temp_path.unlink(missing_ok=True)
-                except Exception:
-                    pass
-
-            if sys.platform != "win32":
-                try:
-                    os.chmod(target_path, 0o600)
-                except Exception:
-                    pass
-            return True
-        except Exception as e:
-            print(f"[ModelRouter] Error saving configuration to {target_path}: {e}", file=sys.stderr)
-            try:
-                with open(target_path, "w", encoding="utf-8") as f:
-                    json.dump(data, f, indent=2)
-                return True
-            except Exception as e2:
-                print(f"[ModelRouter] Direct fallback save also failed to {target_path}: {e2}", file=sys.stderr)
+        with self._save_lock:
+            target_store = self.secrets
+            if target_store.path is None:
+                target_store = EnvSecretStore(default_env_path_for(target_path))
+            # 1. Secrets first. If the .env write fails we must not write a JSON that lost its keys.
+            if not self._sync_secrets(target_store):
+                print(f"[ModelRouter] Refusing to save {target_path}: could not write API keys to {target_store.path}", file=sys.stderr)
                 return False
+
+            def_dict = self.default_rule.to_config_dict()
+            data = {
+                "default_route": def_dict,
+                "routes": [r.to_config_dict() for r in self.rules if not r.is_default and r.id != "default"],
+            }
+
+            try:
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                temp_path = target_path.with_name(f"{target_path.stem}.tmp_{os.getpid()}_{time.time_ns()}.json")
+                with open(temp_path, "w", encoding="utf-8") as f:
+                    json.dump(data, f, indent=2)
+
+                try:
+                    os.replace(temp_path, target_path)
+                except Exception:
+                    # Direct write fallback if os.replace encounters Windows file lock issues
+                    with open(target_path, "w", encoding="utf-8") as f:
+                        json.dump(data, f, indent=2)
+                    try:
+                        if temp_path.exists():
+                            temp_path.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+
+                if sys.platform != "win32":
+                    try:
+                        os.chmod(target_path, 0o600)
+                    except Exception:
+                        pass
+                return True
+            except Exception as e:
+                print(f"[ModelRouter] Error saving configuration to {target_path}: {e}", file=sys.stderr)
+                try:
+                    with open(target_path, "w", encoding="utf-8") as f:
+                        json.dump(data, f, indent=2)
+                    return True
+                except Exception as e2:
+                    print(f"[ModelRouter] Direct fallback save also failed to {target_path}: {e2}", file=sys.stderr)
+                    return False
+
+    # ── Learned request rewrites ─────────────────────────────────────────
+    def learn_rewrites(self, route_id: Optional[str], rules: List[Dict[str, Any]], evidence: str = "", persist: bool = True) -> List[Dict[str, Any]]:
+        """
+        Attach repair rules that were proven to work onto a route, deduplicated by effect,
+        and persist them to model_routes.json. Returns the rules that were actually added.
+        """
+        rule_obj = self.get_rule(route_id)
+        if not rule_obj or not rules:
+            return []
+        existing_sigs = {rule_signature(r) for r in rule_obj.request_rewrites}
+        added = []
+        for r in rules:
+            stamped = stamp_learned(r, evidence)
+            if rule_signature(stamped) in existing_sigs:
+                continue
+            existing_sigs.add(rule_signature(stamped))
+            added.append(stamped)
+        if not added:
+            return []
+        rule_obj.set_rewrites(rule_obj.request_rewrites + added)
+        if getattr(self, "_tlog_fn", None):
+            from_desc = ", ".join(f"{a['param']}:{a['action']}" for a in added)
+            self._tlog_fn(f"[telemetry] [REWRITE LEARNED] route='{rule_obj.name}' ({rule_obj.id}) saved {len(added)} rule(s): {from_desc}. Evidence: '{(evidence or '')[:160]}'")
+        if persist and self.config_path:
+            self._merge_learned_into_disk(rule_obj.id, added)
+        return added
+
+    def _merge_learned_into_disk(self, route_id: str, added: List[Dict[str, Any]]):
+        """
+        Persist learned rules by merging them into the on-disk config, so concurrent edits
+        from the dashboard (which saves the same file) are not clobbered.
+        """
+        with self._save_lock:
+            try:
+                data = {}
+                if self.config_path.exists():
+                    with open(self.config_path, "r", encoding="utf-8") as f:
+                        data = json.load(f) or {}
+                target = None
+                if route_id == "default":
+                    target = data.setdefault("default_route", {})
+                else:
+                    for r in data.get("routes", []) or []:
+                        if r.get("id") == route_id:
+                            target = r
+                            break
+                if target is None:
+                    # Route was removed on disk by another process; never clobber disk with stale memory.
+                    if not self.config_path.exists():
+                        self.save()
+                    return
+                current = normalize_rewrites(target.get("request_rewrites"))
+                sigs = {rule_signature(r) for r in current}
+                for a in added:
+                    if rule_signature(a) not in sigs:
+                        current.append(a)
+                        sigs.add(rule_signature(a))
+                target["request_rewrites"] = current
+                tmp = self.config_path.with_name(f"{self.config_path.stem}.tmp_{os.getpid()}_{time.time_ns()}.json")
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(data, f, indent=2)
+                try:
+                    os.replace(tmp, self.config_path)
+                except Exception:
+                    with open(self.config_path, "w", encoding="utf-8") as f:
+                        json.dump(data, f, indent=2)
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+            except Exception as e:
+                print(f"[ModelRouter] Failed to persist learned rewrites for {route_id}: {e}", file=sys.stderr)
 
     def _rule_to_result(self, rule: ModelRouteRule) -> RouteResolutionResult:
         return RouteResolutionResult(
@@ -1082,33 +1305,40 @@ class ModelRouter:
             canary_probe=False,
         )
 
+    def all_rules(self) -> List[ModelRouteRule]:
+        """Every route, the default included, as one flat list (default first, then custom routes)."""
+        rules = []
+        if self.default_rule:
+            rules.append(self.default_rule)
+        rules.extend(r for r in self.rules if not r.is_default and r.id != "default")
+        return rules
+
     def resolve_chain(self, model_name: Optional[str]) -> List[RouteResolutionResult]:
         """
-        Resolve all matching candidate routes for the requested model name in priority order.
-        Custom rules matching the model are added in descending priority order.
-        If no custom rules match, the default rule is returned as fallback (if enabled and not excluded).
-        If default rule is disabled/frozen or excluded, returns an empty list.
+        Resolve all candidate routes for the requested model name, highest priority first.
+
+        The default route is an ordinary route here: it competes on its own pattern,
+        exclude_pattern and priority exactly like every other route. Routes that share
+        a priority form one balanced pool in select_admission_route().
+
+        Routes that recently reported 'model not found' for this model are skipped
+        (unless every matching route did, in which case all are returned so the caller
+        still gets an authentic upstream error).
+
+        Model-less calls (e.g. /v1/models, /props) carry no model name; they go to the
+        enabled catch-all routes (pattern '.*'), in priority order.
         """
-        matches: List[RouteResolutionResult] = []
         clean_name = str(model_name).strip() if model_name else ""
-
-        # 1. Custom rules matching clean_name
-        custom_rules = [r for r in self.rules if not r.is_default and r.id != "default"]
-        custom_rules.sort(key=lambda x: x.priority, reverse=True)
-
-        for rule in custom_rules:
-            if rule.matches(clean_name):
-                matches.append(self._rule_to_result(rule))
-
-        # 2. If no custom rules matched, fall back to default rule if enabled and not excluded
-        if not matches:
-            def_rule = self.default_rule
-            # Model-less calls (e.g. /v1/models, /props) carry no model name: route them to the
-            # enabled default upstream instead of running them through pattern matching.
-            if def_rule and def_rule.enabled and (not clean_name or def_rule.matches(clean_name)):
-                matches.append(self._rule_to_result(def_rule))
-
-        return matches
+        if clean_name:
+            raw_matched = [r for r in self.all_rules() if r.matches(clean_name)]
+            matched = [r for r in raw_matched if not r.is_model_marked_unsupported(clean_name)]
+            if not matched:
+                matched = raw_matched
+        else:
+            matched = [r for r in self.all_rules() if r.accepts_modelless()]
+        # Stable sort: equal priorities keep config order (default first for deterministic /v1/models).
+        matched.sort(key=lambda x: x.priority, reverse=True)
+        return [self._rule_to_result(r) for r in matched]
 
     def resolve(self, model_name: Optional[str]) -> Optional[RouteResolutionResult]:
         """
@@ -1132,9 +1362,11 @@ class ModelRouter:
         if not candidates:
             return None, None, False
 
+        rules_by_id = {r.id: r for r in self.all_rules()}
+
         # Refresh candidate circuit breaker states
         for c in candidates:
-            r = self.get_rule(c.route_id)
+            r = rules_by_id.get(c.route_id)
             if r:
                 c.circuit_state = r.get_circuit_state()
                 c.is_cooling_down = r.is_cooling_down()
@@ -1143,7 +1375,7 @@ class ModelRouter:
         # Eligible candidates: CLOSED, or HALF_OPEN with no canary in flight
         available_candidates = [
             c for c in candidates
-            if (self.get_rule(c.route_id).is_available_for_admission() if self.get_rule(c.route_id) else not c.is_cooling_down)
+            if (rules_by_id[c.route_id].is_available_for_admission() if c.route_id in rules_by_id else not c.is_cooling_down)
         ]
 
         if available_candidates:
@@ -1153,80 +1385,99 @@ class ModelRouter:
             min_remaining = min(c.cooldown_remaining for c in candidates)
             pool = [c for c in candidates if c.cooldown_remaining == min_remaining]
 
-        def _finalize_picked(cand: RouteResolutionResult, lim: UpstreamConcurrencyLimiter, acquired: bool):
-            r = self.get_rule(cand.route_id)
+        allow_emergency = not available_candidates
+
+        async def _try_acquire_cand(cand: RouteResolutionResult, lim: UpstreamConcurrencyLimiter) -> Optional[bool]:
+            r = rules_by_id.get(cand.route_id)
+            claimed_canary = False
             if r and r.get_circuit_state() in ("HALF_OPEN", "OPEN"):
+                if r._canary_in_flight and not allow_emergency:
+                    return None
                 r._canary_in_flight = True
                 cand.canary_probe = True
-            return cand, lim, acquired
+                claimed_canary = True
+            try:
+                acquired = await lim.try_acquire()
+            except BaseException:
+                if claimed_canary and r:
+                    r._canary_in_flight = False
+                    cand.canary_probe = False
+                raise
+            if not acquired and claimed_canary and r:
+                r._canary_in_flight = False
+                cand.canary_probe = False
+            return acquired
 
         if len(pool) == 1:
-            limiter = self.get_limiter(pool[0].route_id)
-            acquired = await limiter.try_acquire()
-            return _finalize_picked(pool[0], limiter, acquired)
+            r_only = rules_by_id.get(pool[0].route_id)
+            limiter = r_only.limiter if r_only else self.get_limiter(pool[0].route_id)
+            acquired = await _try_acquire_cand(pool[0], limiter)
+            if acquired is None:
+                return None, None, False
+            return pool[0], limiter, acquired
 
-        # Determine if balanced mode is active
-        is_balanced = (self.routing_strategy in ("balanced", "least_conn", "round_robin"))
-        if not is_balanced:
-            is_balanced = any(c.strategy in ("balanced", "least_conn", "round_robin") for c in pool)
-
-        if not is_balanced:
-            # ── Default Priority Spillover ──────────────────────────────────
-            for cand in pool:
-                limiter = self.get_limiter(cand.route_id)
-                if await limiter.try_acquire():
-                    return _finalize_picked(cand, limiter, True)
-
-            best_candidate = pool[0]
-            best_limiter = self.get_limiter(best_candidate.route_id)
-            min_queued = best_limiter.queued
-
-            for cand in pool[1:]:
-                lim = self.get_limiter(cand.route_id)
-                q_depth = lim.queued
-                if q_depth < min_queued:
-                    min_queued = q_depth
-                    best_candidate = cand
-                    best_limiter = lim
-
-            return _finalize_picked(best_candidate, best_limiter, False)
-
-        # ── Balanced Routing Strategy (Equal Priority Pool) ─────────────────
+        # ── Priority tiers, each tier an equal-share balanced pool ──────────
+        # Higher priority tiers are always tried first. Inside a tier every route
+        # (the default included) gets an equal share: least relative load wins,
+        # per-tier round-robin breaks ties. Lower tiers only receive spillover.
         prio_map: Dict[int, List[RouteResolutionResult]] = {}
         for cand in pool:
             prio_map.setdefault(cand.priority, []).append(cand)
 
         sorted_prios = sorted(prio_map.keys(), reverse=True)
+        if len(self._rr_counters) > 1024:
+            self._rr_counters.clear()
 
         for prio in sorted_prios:
             tier_candidates = prio_map[prio]
             tier_len = len(tier_candidates)
-            self._rr_counter += 1
-            cur_rr = self._rr_counter
+            if tier_len == 1:
+                cand = tier_candidates[0]
+                r_c = rules_by_id.get(cand.route_id)
+                limiter = r_c.limiter if r_c else self.get_limiter(cand.route_id)
+                if await _try_acquire_cand(cand, limiter):
+                    return cand, limiter, True
+                continue
+
+            tier_key = (prio, tuple(c.route_id for c in tier_candidates))
+            cur_rr = self._rr_counters.get(tier_key, 0) + 1
+            self._rr_counters[tier_key] = cur_rr
 
             def tier_sort_key(item: Tuple[int, RouteResolutionResult]):
                 idx, c = item
-                lim = self.get_limiter(c.route_id)
-                return (lim.queued > 0, lim.active, (idx - cur_rr) % tier_len)
+                r_c = rules_by_id.get(c.route_id)
+                lim = r_c.limiter if r_c else self.get_limiter(c.route_id)
+                load_ratio = lim.active / max(1, lim.max_concurrent)
+                return (lim.queued > 0, load_ratio, lim.active, (idx - cur_rr) % tier_len)
 
             indexed_tier = list(enumerate(tier_candidates))
             indexed_tier.sort(key=tier_sort_key)
 
             for _, cand in indexed_tier:
-                limiter = self.get_limiter(cand.route_id)
-                if await limiter.try_acquire():
-                    return _finalize_picked(cand, limiter, True)
+                r_c = rules_by_id.get(cand.route_id)
+                limiter = r_c.limiter if r_c else self.get_limiter(cand.route_id)
+                if await _try_acquire_cand(cand, limiter):
+                    return cand, limiter, True
 
-        all_limiters = [(c, self.get_limiter(c.route_id)) for c in pool]
+        all_limiters = [
+            (c, rules_by_id[c.route_id].limiter if c.route_id in rules_by_id else self.get_limiter(c.route_id))
+            for c in pool
+        ]
         min_queued = min(lim.queued for _, lim in all_limiters)
         min_q_candidates = [c for c, lim in all_limiters if lim.queued == min_queued]
 
         max_prio = max(c.priority for c in min_q_candidates)
         top_tier_tied = [c for c in min_q_candidates if c.priority == max_prio]
 
-        self._rr_counter += 1
-        picked_cand = top_tier_tied[self._rr_counter % len(top_tier_tied)]
-        return _finalize_picked(picked_cand, self.get_limiter(picked_cand.route_id), False)
+        tied_key = ("q", max_prio, tuple(c.route_id for c in top_tier_tied))
+        q_rr = self._rr_counters.get(tied_key, 0) + 1
+        self._rr_counters[tied_key] = q_rr
+        picked_cand = top_tier_tied[q_rr % len(top_tier_tied)]
+        r_p = rules_by_id.get(picked_cand.route_id)
+        if r_p and r_p.get_circuit_state() in ("HALF_OPEN", "OPEN"):
+            r_p._canary_in_flight = True
+            picked_cand.canary_probe = True
+        return picked_cand, (r_p.limiter if r_p else self.get_limiter(picked_cand.route_id)), False
 
     def get_rule(self, route_id: Optional[str] = None) -> Optional[ModelRouteRule]:
         """
@@ -1292,6 +1543,12 @@ class ModelRouter:
         if rule:
             rule.release_canary()
 
+    def mark_route_model_unsupported(self, route_id: Optional[str], model_name: Optional[str], ttl_seconds: float = 1800.0):
+        """Record that ``route_id`` does not serve ``model_name`` so pools skip it for a TTL."""
+        rule = self.get_rule(route_id)
+        if rule and model_name:
+            rule.mark_model_unsupported(model_name, ttl_seconds=ttl_seconds)
+
     def get_limiter(self, route_id: Optional[str] = None) -> UpstreamConcurrencyLimiter:
         """
         Get the concurrency limiter for a specific route, or the default limiter.
@@ -1299,7 +1556,7 @@ class ModelRouter:
         if not route_id or route_id == "default" or (self.default_rule and self.default_rule.id == route_id):
             return self.default_rule.limiter if self.default_rule else self.default_limiter
         for rule in self.rules:
-            if rule.id == route_id and rule.enabled:
+            if rule.id == route_id:
                 return rule.limiter
         return self.default_rule.limiter if self.default_rule else self.default_limiter
 
@@ -1361,43 +1618,109 @@ class ModelRouter:
         }
 
     def to_dict(self, mask_keys: bool = False) -> Dict[str, Any]:
-        def_dict = self.default_rule.to_dict(mask_keys=mask_keys) if self.default_rule else {
-            "id": "default",
-            "name": self.default_name,
-            "pattern": ".*",
-            "upstream_url": self.default_upstream_url,
-            "api_key": mask_api_key(self.default_api_key) if mask_keys else self.default_api_key,
-            "has_api_key": bool(self.default_api_key),
-            "enabled": True,
-            "priority": 0,
-            "strategy": "inherit",
-            "max_concurrent": self.default_max_concurrent,
-            "slot_cooldown_ms": self.default_slot_cooldown_ms,
-            "max_rpm": self.default_max_rpm,
-            "timeout": self.default_timeout,
-            "fallback_upstream_url": self.default_fallback_upstream_url,
-            "retry_policy": self.default_retry_policy,
-            "exclude_pattern": None,
-            "is_default": True,
-            "limiter_stats": self.default_limiter.get_stats(),
-        }
+        def_dict = self.default_rule.to_dict(mask_keys=mask_keys)
         custom_dicts = [r.to_dict(mask_keys=mask_keys) for r in self.rules if not r.is_default and r.id != "default"]
         return {
-            "routing_strategy": self.routing_strategy,
+            "routing_strategy": "balanced",
+            "snapshot_at": time.time(),
+            "env_file": str(self.env_path) if self.env_path else None,
             "default_route": def_dict,
             "routes": custom_dicts,
             "limiters_summary": self.get_all_limiters_stats(),
         }
+
+    # ── Incoming-update helpers ──────────────────────────────────────────
+    def _incoming_key(self, rdata: Dict[str, Any], existing: Optional[ModelRouteRule], route_id: str,
+                      null_clears: bool) -> Tuple[Optional[str], Optional[str], bool]:
+        """
+        Work out (api_key, api_key_env, secret_dirty) for a route from an API/dashboard payload.
+        - masked key echoed back      -> keep existing secret
+        - empty string                -> clear key and its env reference
+        - new raw key                 -> becomes the secret (written to .env on save)
+        - api_key_env only            -> resolve the secret from .env / environment
+        """
+        ex_key = existing.api_key if existing else None
+        ex_env = existing.api_key_env if existing else None
+        ex_dirty = existing._secret_dirty if existing else False
+
+        env_in = rdata.get("api_key_env") if "api_key_env" in rdata else ex_env
+        env_in = str(env_in).strip() if is_valid_env_name(env_in) else None
+
+        if "api_key" in rdata:
+            incoming = rdata.get("api_key")
+            if incoming is None:
+                if null_clears:
+                    if env_in and "api_key_env" in rdata and rdata.get("api_key_env"):
+                        return self.secrets.get(env_in), env_in, False
+                    return None, None, False
+                if env_in and env_in != ex_env:
+                    return self.secrets.get(env_in), env_in, False
+                return ex_key, ex_env, ex_dirty
+            s = str(incoming).strip()
+            if not s:
+                return None, None, False
+            if ex_key and s == mask_api_key(ex_key):
+                return ex_key, ex_env or env_in, ex_dirty
+            if _looks_masked(s):
+                # A masked placeholder never becomes a secret: resolve the real key from .env instead.
+                env_name = env_in or ex_env or route_key_env_name(route_id)
+                return (self.secrets.get(env_name) or ex_key), env_name, False
+            return s, env_in or ex_env or route_key_env_name(route_id), True
+
+        if env_in and env_in != ex_env:
+            return self.secrets.get(env_in), env_in, False
+        return ex_key, ex_env, ex_dirty
+
+    @staticmethod
+    def _merge_incoming_rewrites(existing: Optional[ModelRouteRule], rdata: Dict[str, Any],
+                                 snapshot_at: Optional[float]) -> List[Dict[str, Any]]:
+        """
+        Merge request_rewrites from a dashboard/API payload.
+        - Key absent: keep existing rules untouched.
+        - Key present: the payload is authoritative (lets users delete rules), except
+          auto-learned rules created *after* the client's snapshot, which the client
+          could not have known about. Those are preserved.
+        """
+        ex_rules = existing.request_rewrites if existing else []
+        if "request_rewrites" not in rdata:
+            return [dict(r) for r in ex_rules]
+        incoming = normalize_rewrites(rdata.get("request_rewrites"))
+        # Keep live hit counters for rules the client echoed back
+        ex_by_id = {r["id"]: r for r in ex_rules}
+        for r in incoming:
+            ex = ex_by_id.get(r["id"])
+            if ex and "hits" in ex:
+                r["hits"] = max(int(r.get("hits", 0) or 0), int(ex.get("hits", 0) or 0))
+                if ex.get("last_applied"):
+                    r["last_applied"] = ex["last_applied"]
+        if snapshot_at:
+            incoming_ids = {r["id"] for r in incoming}
+            incoming_sigs = {rule_signature(r) for r in incoming}
+            for r in ex_rules:
+                if r.get("source") != "auto" or r["id"] in incoming_ids or rule_signature(r) in incoming_sigs:
+                    continue
+                learned = r.get("learned_at")
+                try:
+                    from datetime import datetime as _dt
+                    learned_ts = _dt.fromisoformat(str(learned)).timestamp() if learned else 0.0
+                except Exception:
+                    learned_ts = 0.0
+                if learned_ts > float(snapshot_at):
+                    incoming.append(dict(r))
+        return incoming
 
     def update_from_dict(self, data: Dict[str, Any]) -> None:
         """
         Update router state from a dict, preserving live limiter instances.
         The default rule is preserved and cannot be removed.
         """
-        if "routing_strategy" in data:
-            self.routing_strategy = str(data["routing_strategy"]).strip().lower()
+        snapshot_at = data.get("snapshot_at")
+        try:
+            snapshot_at = float(snapshot_at) if snapshot_at is not None else None
+        except (TypeError, ValueError):
+            snapshot_at = None
 
-        routes_data = data.get("routes", [])
+        routes_data = data.get("routes", []) or []
         def_rule_data = None
         for r in routes_data:
             if r.get("id") == "default" or r.get("is_default"):
@@ -1414,28 +1737,19 @@ class ModelRouter:
                 self.default_name = str(def_rule_data["name"]).strip()
                 self.default_rule.name = self.default_name
             if "pattern" in def_rule_data:
-                self.default_rule.pattern = str(def_rule_data["pattern"]).strip() or ".*"
+                self.default_rule.pattern = str(def_rule_data["pattern"] or "").strip() or ".*"
             if "exclude_pattern" in def_rule_data:
                 self.default_rule.exclude_pattern = str(def_rule_data["exclude_pattern"]).strip() if def_rule_data["exclude_pattern"] else None
             if "enabled" in def_rule_data:
                 self.default_rule.enabled = bool(def_rule_data["enabled"])
-            if "priority" in def_rule_data:
+            if "priority" in def_rule_data and def_rule_data["priority"] is not None:
                 self.default_rule.priority = int(def_rule_data["priority"])
-            if "strategy" in def_rule_data:
-                self.default_rule.strategy = str(def_rule_data["strategy"]).strip().lower()
-            if "api_key" in def_rule_data:
-                incoming_def_key = def_rule_data["api_key"]
-                if incoming_def_key is not None:
-                    incoming_def_str = str(incoming_def_key).strip()
-                    if not incoming_def_str:
-                        self.default_api_key = None
-                    elif self.default_api_key and incoming_def_str == mask_api_key(self.default_api_key):
-                        pass
-                    else:
-                        self.default_api_key = incoming_def_str
-                else:
-                    self.default_api_key = None
-                self.default_rule.api_key = self.default_api_key
+            if "api_key" in def_rule_data or "api_key_env" in def_rule_data:
+                key, env, def_dirty = self._incoming_key(def_rule_data, self.default_rule, "default", null_clears=True)
+                self.default_api_key = key
+                self.default_rule.api_key = key
+                self.default_rule.api_key_env = env
+                self.default_rule._secret_dirty = def_dirty
             if "max_concurrent" in def_rule_data:
                 self.default_max_concurrent = max(1, int(def_rule_data["max_concurrent"]))
                 self.default_rule.max_concurrent = self.default_max_concurrent
@@ -1463,6 +1777,8 @@ class ModelRouter:
             if "circuit_breaker" in def_rule_data:
                 self.default_circuit_breaker = normalize_circuit_breaker(def_rule_data["circuit_breaker"])
                 self.default_rule.circuit_breaker = self.default_circuit_breaker
+            if "request_rewrites" in def_rule_data:
+                self.default_rule.set_rewrites(self._merge_incoming_rewrites(self.default_rule, def_rule_data, snapshot_at))
 
             self.default_rule._compile_regex()
 
@@ -1486,17 +1802,7 @@ class ModelRouter:
             r_policy = r.get("retry_policy")
             cb_val = r.get("circuit_breaker")
 
-            incoming_key = r.get("api_key")
-            if incoming_key is not None:
-                incoming_key_str = str(incoming_key).strip()
-                if not incoming_key_str:
-                    api_key_val = None
-                elif existing and existing.api_key and incoming_key_str == mask_api_key(existing.api_key):
-                    api_key_val = existing.api_key
-                else:
-                    api_key_val = incoming_key_str
-            else:
-                api_key_val = existing.api_key if existing else None
+            api_key_val, api_key_env_val, key_dirty = self._incoming_key(r, existing, r_id, null_clears=False)
 
             rule = ModelRouteRule(
                 id=r_id,
@@ -1504,9 +1810,9 @@ class ModelRouter:
                 pattern=r.get("pattern", ""),
                 upstream_url=r.get("upstream_url", self.default_upstream_url),
                 api_key=api_key_val,
+                api_key_env=api_key_env_val,
                 enabled=r.get("enabled", True),
                 priority=priority_val,
-                strategy=r.get("strategy", existing.strategy if existing else "inherit"),
                 max_concurrent=max_c,
                 slot_cooldown_ms=slot_cd,
                 max_rpm=rpm_val,
@@ -1515,9 +1821,11 @@ class ModelRouter:
                 retry_policy=r_policy,
                 circuit_breaker=cb_val,
                 exclude_pattern=r.get("exclude_pattern"),
+                request_rewrites=self._merge_incoming_rewrites(existing, r, snapshot_at),
                 limiter=existing.limiter if existing else None,
                 is_default=False,
             )
+            rule._secret_dirty = key_dirty
             new_custom_rules.append(rule)
 
         new_custom_rules.sort(key=lambda x: x.priority, reverse=True)
@@ -1528,4 +1836,3 @@ class ModelRouter:
             self.default_rule.set_tlog(self._tlog_fn)
         if getattr(self, "_tlog_fn", None):
             self._tlog_fn(f"[telemetry] [CONFIG CHANGE] Routes updated: {len(self.rules)} custom rules, default='{self.default_name}' ({self.default_upstream_url})")
-

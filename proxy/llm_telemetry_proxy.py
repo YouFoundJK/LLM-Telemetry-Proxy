@@ -66,6 +66,8 @@ except ImportError:
     )
 
 import proxy.telemetry_db as telemetry_db
+from proxy.env_secrets import redact_secrets
+from proxy.proxy_auth import ProxyAuthenticator, make_auth_middleware
 from proxy.telemetry_db import (
     format_time_remaining,
     RollingTokenBudget,
@@ -132,26 +134,56 @@ _model_router_inst = ModelRouter(config_path=ROUTES_CONFIG_FILE)
 if not ROUTES_CONFIG_FILE.exists():
     _model_router_inst.default_upstream_url = DEFAULT_UPSTREAM
 
-MAX_CONCURRENT = int(os.environ.get("MAX_CONCURRENT", 3))
-SLOT_COOLDOWN_MS = int(os.environ.get("CONCURRENCY_SLOT_COOLDOWN_MS", 50))
-RETRY_429_MAX = int(os.environ.get("RETRY_429_MAX", 3))
+_ENV_MAX_CONCURRENT = os.environ.get("MAX_CONCURRENT")
+_ENV_SLOT_COOLDOWN_MS = os.environ.get("CONCURRENCY_SLOT_COOLDOWN_MS")
+_ENV_RETRY_429_MAX = os.environ.get("RETRY_429_MAX")
+# These knobs only configure the default route when explicitly provided (env or CLI);
+# otherwise the values saved in model_routes.json are authoritative, like for every other route.
+MAX_CONCURRENT = int(_ENV_MAX_CONCURRENT) if _ENV_MAX_CONCURRENT else None
+SLOT_COOLDOWN_MS = int(_ENV_SLOT_COOLDOWN_MS) if _ENV_SLOT_COOLDOWN_MS else None
+RETRY_429_MAX = int(_ENV_RETRY_429_MAX) if _ENV_RETRY_429_MAX else None
 UPSTREAM_SESSION_KEY = web.AppKey("upstream_session", aiohttp.ClientSession) if hasattr(web, "AppKey") else "upstream_session"
 
 _concurrency_limiter = _model_router_inst.get_limiter()
-_concurrency_limiter.max_concurrent = MAX_CONCURRENT
-_concurrency_limiter.slot_cooldown_seconds = SLOT_COOLDOWN_MS / 1000.0
+
+
+def _apply_default_route_overrides(router, max_concurrent=None, slot_cooldown_ms=None, retry_max=None, upstream=None):
+    """Apply explicitly provided CLI/env overrides to the default route's own config."""
+    rule = router.default_rule
+    if upstream:
+        router.default_upstream_url = str(upstream).rstrip("/")
+        rule.upstream_url = router.default_upstream_url
+    if max_concurrent is not None:
+        rule.max_concurrent = max(1, int(max_concurrent))
+        router.default_max_concurrent = rule.max_concurrent
+        rule.limiter.max_concurrent = rule.max_concurrent
+    if slot_cooldown_ms is not None:
+        rule.slot_cooldown_ms = max(0, int(slot_cooldown_ms))
+        router.default_slot_cooldown_ms = rule.slot_cooldown_ms
+        rule.limiter.slot_cooldown_seconds = rule.slot_cooldown_ms / 1000.0
+    if retry_max is not None:
+        policy = dict(rule.retry_policy)
+        policy["max_retries"] = max(0, int(retry_max))
+        policy["enabled"] = policy["max_retries"] > 0
+        rule.retry_policy = policy
+        router.default_retry_policy = policy
+
+
+_apply_default_route_overrides(_model_router_inst, MAX_CONCURRENT, SLOT_COOLDOWN_MS, RETRY_429_MAX)
 _upstream_semaphore = _concurrency_limiter
 
 
 def _tlog(msg: str):
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    print(f"[{ts}] {msg}", file=sys.stderr, flush=True)
+    print(f"[{ts}] {redact_secrets(str(msg))}", file=sys.stderr, flush=True)
 
 
 # Initialize submodules with shared references
 _model_router_inst.set_tlog(_tlog)
+# Proxy access authentication (LLM_PROXY_ACCESS_KEYS in .env; disabled when unset)
+_proxy_authenticator = ProxyAuthenticator(env_file=_model_router_inst.env_path, tlog=_tlog)
 payload_inspector.set_admin_router(_model_router_inst, DEFAULT_UPSTREAM, _tlog)
-proxy_forwarder.set_forwarder_globals(_model_router_inst, DEFAULT_UPSTREAM, UPSTREAM_SESSION_KEY, RETRY_429_MAX, _tlog)
+proxy_forwarder.set_forwarder_globals(_model_router_inst, DEFAULT_UPSTREAM, UPSTREAM_SESSION_KEY, RETRY_429_MAX, _tlog, authenticator=_proxy_authenticator)
 
 
 # ── App Factory & Lifecycle ──────────────────────────────────────────────────
@@ -161,7 +193,7 @@ async def cors_middleware(request, handler):
         return web.Response(headers={
             "Access-Control-Allow-Origin": "*",
             "Access-Control-Allow-Methods": "GET, POST, OPTIONS, PUT, DELETE",
-            "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Requested-With",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Requested-With, X-Proxy-Key, x-api-key, api-key",
         })
     try:
         response = await handler(request)
@@ -176,13 +208,14 @@ async def cors_middleware(request, handler):
         ex.headers["Access-Control-Allow-Origin"] = "*"
         raise ex
     except Exception as ex:
-        err_response = web.json_response({"error": {"message": str(ex), "type": "proxy_internal_error"}}, status=500)
+        err_response = web.json_response({"error": {"message": redact_secrets(str(ex)), "type": "proxy_internal_error"}}, status=500)
         err_response.headers["Access-Control-Allow-Origin"] = "*"
         return err_response
 
 
 def create_app():
-    app = web.Application(client_max_size=10 * 1024 * 1024, middlewares=[cors_middleware])
+    # CORS outermost so 401s from the auth layer still carry CORS headers.
+    app = web.Application(client_max_size=10 * 1024 * 1024, middlewares=[cors_middleware, make_auth_middleware(_proxy_authenticator)])
 
     async def on_startup(application):
         connector = aiohttp.TCPConnector(
@@ -244,9 +277,9 @@ def main():
     parser.add_argument("--host", type=str, default=LISTEN_HOST, help="Listen host (default 0.0.0.0)")
     parser.add_argument("--upstream", type=str, default=proxy_forwarder.UPSTREAM, help="Upstream API base URL")
     parser.add_argument("--token-limit", type=int, default=DAILY_TOKEN_LIMIT, help="Daily token budget cap (default 480000000)")
-    parser.add_argument("--max-concurrent", type=int, default=MAX_CONCURRENT, help="Maximum concurrent upstream requests (default 4)")
-    parser.add_argument("--slot-cooldown-ms", type=int, default=SLOT_COOLDOWN_MS, help="Cooldown gap in ms before dispatching next queued request when max concurrency is hit (default 50)")
-    parser.add_argument("--retry-429-max", type=int, default=RETRY_429_MAX, help="Max retry attempts on upstream rate limits and transient hiccups (default 3, 0 disables)")
+    parser.add_argument("--max-concurrent", type=int, default=MAX_CONCURRENT, help="Override the default route's max concurrent requests (default: value saved in model_routes.json)")
+    parser.add_argument("--slot-cooldown-ms", type=int, default=SLOT_COOLDOWN_MS, help="Override the default route's slot cooldown gap in ms (default: value saved in model_routes.json)")
+    parser.add_argument("--retry-429-max", type=int, default=RETRY_429_MAX, help="Override the default route's max retries on transient errors (default: value saved in model_routes.json, 0 disables)")
     parser.add_argument("--db", type=str, default=str(telemetry_db.DB_PATH), help="SQLite database file path")
     parser.add_argument("--pid-file", type=str, default=str(PID_FILE), help="PID file path")
     args = parser.parse_args()
@@ -264,22 +297,18 @@ def main():
     payload_inspector.DB_PATH = p_db
 
     curr_router = proxy_forwarder._model_router or _model_router_inst
-    if args.upstream and args.upstream != DEFAULT_UPSTREAM:
-        curr_router.default_upstream_url = args.upstream
-        proxy_forwarder.UPSTREAM = args.upstream
-    elif curr_router.default_upstream_url:
-        proxy_forwarder.UPSTREAM = curr_router.default_upstream_url
-
-    _concurrency_limiter.max_concurrent = MAX_CONCURRENT
-    _concurrency_limiter.slot_cooldown_seconds = max(0.0, SLOT_COOLDOWN_MS / 1000.0)
+    upstream_override = args.upstream if (args.upstream and args.upstream != DEFAULT_UPSTREAM) else None
+    _apply_default_route_overrides(curr_router, MAX_CONCURRENT, SLOT_COOLDOWN_MS, RETRY_429_MAX, upstream_override)
+    proxy_forwarder.UPSTREAM = curr_router.default_rule.upstream_url or curr_router.default_upstream_url
 
     _token_budget.daily_limit = DAILY_TOKEN_LIMIT
     _token_budget.db_path = p_db
     _token_budget._load_state()
 
     curr_router.set_tlog(_tlog)
+    _proxy_authenticator.set_env_file(curr_router.env_path)
     payload_inspector.set_admin_router(curr_router, proxy_forwarder.UPSTREAM, _tlog)
-    proxy_forwarder.set_forwarder_globals(curr_router, proxy_forwarder.UPSTREAM, UPSTREAM_SESSION_KEY, RETRY_429_MAX, _tlog)
+    proxy_forwarder.set_forwarder_globals(curr_router, proxy_forwarder.UPSTREAM, UPSTREAM_SESSION_KEY, RETRY_429_MAX, _tlog, authenticator=_proxy_authenticator)
 
     try:
         PID_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -328,7 +357,10 @@ def main():
 
     # Detect Native C-Extension Modules (.so / .pyd)
     native_mods = []
-    checked_mods = ("model_router", "proxy_forwarder", "proxy_stream", "fast_json", "telemetry_db", "payload_inspector")
+    checked_mods = (
+        "model_router", "proxy_forwarder", "proxy_stream", "fast_json",
+        "telemetry_db", "payload_inspector", "env_secrets", "request_rewriter", "proxy_auth",
+    )
     for mod_name in checked_mods:
         m = sys.modules.get(f"proxy.{mod_name}") or sys.modules.get(mod_name)
         if m is not None:
@@ -339,8 +371,14 @@ def main():
     modules_str = f" [Native C-Modules: {len(native_mods)}/{len(checked_mods)} active]" if native_mods else " [Native C-Modules: 0 active (pure Python)]"
 
     print(f"[telemetry] Proxy starting on {LISTEN_HOST}:{LISTEN_PORT}{accel_str}{modules_str}", file=sys.stderr)
-    print(f"[telemetry] Upstream: {proxy_forwarder.UPSTREAM}", file=sys.stderr)
-    print(f"[telemetry] Max Concurrent: {MAX_CONCURRENT} (Slot Cooldown: {SLOT_COOLDOWN_MS}ms, 429 Retries: {RETRY_429_MAX})", file=sys.stderr)
+    print(f"[telemetry] Default route upstream: {proxy_forwarder.UPSTREAM}", file=sys.stderr)
+    _routes_summary = ", ".join(
+        f"{r.name}(prio={r.priority}, max={r.max_concurrent}{', off' if not r.enabled else ''}{', rewrites=' + str(len(r.request_rewrites)) if r.request_rewrites else ''})"
+        for r in curr_router.all_rules()
+    )
+    print(f"[telemetry] Routes (equal priority = pooled): {_routes_summary}", file=sys.stderr)
+    print(f"[telemetry] Route secrets file: {curr_router.env_path}", file=sys.stderr)
+    print(f"[telemetry] Proxy access auth: {'ENABLED' if _proxy_authenticator.enabled else 'DISABLED (set LLM_PROXY_ACCESS_KEYS in .env)'}", file=sys.stderr)
     print(f"[telemetry] DB: {telemetry_db.DB_PATH}", file=sys.stderr)
     print(f"[telemetry] PID: {os.getpid()}", file=sys.stderr)
     print(f"[telemetry] Dashboard: Control via Dashboard UI (http://localhost:9118)", file=sys.stderr)
@@ -365,8 +403,11 @@ class _ProxyModule(ModuleType):
 
     @UPSTREAM.setter
     def UPSTREAM(self, val):
+        # UPSTREAM is the default route's upstream_url (configuration, not routing special-casing).
         proxy_forwarder.UPSTREAM = val
         payload_inspector._default_upstream = val
+        if proxy_forwarder._model_router and val:
+            _apply_default_route_overrides(proxy_forwarder._model_router, upstream=val)
 
     @property
     def DB_PATH(self):
@@ -384,18 +425,31 @@ class _ProxyModule(ModuleType):
     def _model_router(self):
         return proxy_forwarder._model_router
 
+    @property
+    def _proxy_authenticator(self):
+        return _proxy_authenticator
+
     @_model_router.setter
     def _model_router(self, val):
         proxy_forwarder._model_router = val
         payload_inspector.set_admin_router(val, getattr(proxy_forwarder, "UPSTREAM", DEFAULT_UPSTREAM))
+        _proxy_authenticator.set_env_file(getattr(val, "env_path", None))
+        proxy_forwarder._authenticator = _proxy_authenticator
 
     @property
     def RETRY_429_MAX(self):
+        r = proxy_forwarder._model_router
+        if r and r.default_rule:
+            rp = r.default_rule.retry_policy or {}
+            return int(rp.get("max_retries", 0)) if rp.get("enabled", True) else 0
         return proxy_forwarder._retry_429_max
 
     @RETRY_429_MAX.setter
     def RETRY_429_MAX(self, val):
+        # Configures the default route's own retry policy (no per-request special-casing).
         proxy_forwarder._retry_429_max = int(val)
+        if proxy_forwarder._model_router:
+            _apply_default_route_overrides(proxy_forwarder._model_router, retry_max=int(val))
 
     @property
     def _concurrency_limiter(self):

@@ -19,6 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 import proxy.llm_telemetry_proxy as proxy_mod
+from proxy.model_router import ModelRouter
 from proxy.llm_telemetry_proxy import (
     create_app as create_proxy_app,
     make_raw_payload_start_record,
@@ -196,10 +197,13 @@ class TestProxyRawLogEndpoints(AioHTTPTestCase):
         proxy_mod.LOGGER_FILE = self.test_log_file
         proxy_mod.LOGGER_DIR = Path(self.temp_dir.name)
         proxy_mod._raw_logging_enabled = False
+        self.orig_router = proxy_mod._model_router
+        proxy_mod._model_router = ModelRouter(config_path=Path(self.temp_dir.name) / "model_routes.json")
         super().setUp()
 
     def tearDown(self):
         proxy_mod.LOGGER_FILE = self.orig_file
+        proxy_mod._model_router = self.orig_router
         self.temp_dir.cleanup()
         super().tearDown()
 
