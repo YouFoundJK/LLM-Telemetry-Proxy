@@ -4,6 +4,9 @@
  */
 
 const UI = (() => {
+  const _LiveNodes = typeof TelemetryLiveNodes !== 'undefined'
+    ? TelemetryLiveNodes
+    : (typeof require === 'function' ? require('./live_nodes.js') : null);
   
   // HTML sanitization helper
   function escapeHtml(str) {
@@ -153,32 +156,16 @@ const UI = (() => {
     const el = document.getElementById('serverStatus');
     if (!el) return;
 
-    const allModels = data.models || [];
-    let models = [];
-
-    if (liveNodesConfig && liveNodesConfig.length > 0) {
-      const configMap = {};
-      liveNodesConfig.forEach((n, idx) => {
-        configMap[n.name] = { visible: n.visible, index: idx };
-      });
-
-      const visibleModels = allModels.filter(m => {
-        const conf = configMap[m.name];
-        return conf ? conf.visible : false;
-      });
-
-      visibleModels.sort((a, b) => {
-        const idxA = configMap[a.name] ? configMap[a.name].index : 999;
-        const idxB = configMap[b.name] ? configMap[b.name].index : 999;
-        return idxA - idxB;
-      });
-      models = visibleModels;
-    } else {
-      models = allModels;
-    }
+    const allModels = (data && data.models) || [];
+    const models = _LiveNodes
+      ? _LiveNodes.getVisibleOnlineModels(allModels, liveNodesConfig)
+      : allModels;
     
     if (!models.length) {
-      el.innerHTML = '<div class="loading-overlay" style="position:static; padding:20px; color:var(--text-dim); text-align:center;">No active online nodes visible. Click Edit to customize nodes.</div>';
+      const emptyMsg = allModels.length === 0
+        ? 'No upstream e-INFRA nodes are currently online.'
+        : `All ${allModels.length} online nodes are hidden or deprecated. Click Edit to customize.`;
+      el.innerHTML = `<div class="loading-overlay" style="position:static; padding:20px; color:var(--text-dim); text-align:center;">${emptyMsg}</div>`;
       return;
     }
 
@@ -186,15 +173,16 @@ const UI = (() => {
       const runningVal = m.running || 0;
       const loadColor = runningVal > 8 ? 'var(--red)' : runningVal > 4 ? 'var(--orange)' : 'var(--green)';
       
-      const kvPct = (m.kv_cache * 100).toFixed(0);
-      const kvColor = m.kv_cache > 0.8 ? 'var(--red)' : m.kv_cache > 0.5 ? 'var(--orange)' : 'var(--green)';
+      const kvPct = ((m.kv_cache || 0) * 100).toFixed(0);
+      const kvColor = (m.kv_cache || 0) > 0.8 ? 'var(--red)' : (m.kv_cache || 0) > 0.5 ? 'var(--orange)' : 'var(--green)';
 
       const nameColor = TelemetryCharts.getModelColor(m.name);
+      const safeName = escapeHtml(m.name);
 
       return `
         <div class="server-node-card">
-          <div class="node-name" style="color: ${nameColor}; border-bottom: 1px solid rgba(255,255,255,0.05); padding-bottom: 6px; margin-bottom: 8px;" title="${m.name}">
-            ${m.name}
+          <div class="node-name" style="color: ${nameColor}; border-bottom: 1px solid rgba(255,255,255,0.05); padding-bottom: 6px; margin-bottom: 8px;" title="${safeName}">
+            ${safeName}
           </div>
           <div class="metric-row">
             <span class="metric-label">Running Requests</span>
@@ -218,6 +206,109 @@ const UI = (() => {
         </div>
       `;
     }).join('');
+  }
+
+  function _formatOfflineTimestamp(ms) {
+    if (!ms || !Number.isFinite(ms)) return 'Offline';
+    try {
+      return `Last online: ${new Date(ms).toLocaleString()}`;
+    } catch (e) {
+      return 'Offline';
+    }
+  }
+
+  /**
+   * Render pure HTML for the Customize Live Model Nodes modal list (active + archived drawer).
+   */
+  function renderLiveNodesModalHtml(view, options = {}) {
+    const isSearchActive = Boolean(options.isSearchActive);
+    const archivedOpen = Boolean(options.archivedOpen);
+    let html = '';
+
+    if (!view.active || view.active.length === 0) {
+      html += `<div style="color:var(--text-muted); text-align:center; padding: 14px; font-size: 12px;">${
+        isSearchActive ? 'No active models match your filter.' : 'No active models.'
+      }</div>`;
+    } else {
+      html += view.active.map((node, idx) => {
+        const safeName = escapeHtml(node.name);
+        const clsName = getModelClass(node.name);
+        const hiddenClass = node.visible ? '' : ' is-hidden';
+        const newBadge = node.isNew ? '<span class="node-badge-new" title="Recently launched model">NEW</span>' : '';
+        return `
+          <div class="node-edit-item active-node-row${hiddenClass}" data-model-name="${safeName}" draggable="${!isSearchActive}">
+            <span class="node-drag-handle ${isSearchActive ? 'disabled' : ''}" title="${isSearchActive ? 'Clear filter to drag-reorder' : 'Drag to reorder'}">⋮⋮</span>
+            <input type="checkbox" id="chk_active_${idx}" ${node.visible ? 'checked' : ''}>
+            <label class="node-name-label" for="chk_active_${idx}">
+              <span class="tag ${clsName}">${safeName}</span>
+              ${newBadge}
+            </label>
+            <div class="node-order-actions">
+              <button type="button" class="btn-order btn-top" ${node.isFirstActive ? 'disabled' : ''} title="Move to Top">⤒</button>
+              <button type="button" class="btn-order btn-up" ${(node.isFirstActive || isSearchActive) ? 'disabled' : ''} title="Move Up">▲</button>
+              <button type="button" class="btn-order btn-down" ${(node.isLastActive || isSearchActive) ? 'disabled' : ''} title="Move Down">▼</button>
+              <button type="button" class="btn-order btn-deprecate" title="Deprecate model (move to archived)">⊘</button>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    if (view.counts && view.counts.totalArchived > 0) {
+      const autoExpand = view.counts.totalActive === 0 && view.counts.totalArchived > 0;
+      const isOpen = archivedOpen || autoExpand || (isSearchActive && view.archived.length > 0);
+      const summaryLabel = isSearchActive
+        ? `Deprecated & Offline (${view.archived.length} of ${view.counts.totalArchived})`
+        : `Deprecated & Offline (${view.counts.totalArchived})`;
+      const purgeBarHtml = view.counts.offlineArchived > 0
+        ? `<div class="nodes-archived-actions"><button type="button" id="purgeOfflineNodesBtn" class="btn-action btn-xs">Purge Offline (${view.counts.offlineArchived})</button></div>`
+        : '';
+
+      const archivedRowsHtml = view.archived.length === 0
+        ? '<div style="color:var(--text-muted); text-align:center; padding: 10px; font-size: 12px;">No archived or offline models match your filter.</div>'
+        : view.archived.map(node => {
+            const safeName = escapeHtml(node.name);
+            const clsName = getModelClass(node.name);
+            const statusText = node.statusKind === 'offline'
+              ? 'OFFLINE'
+              : (node.statusKind === 'deprecated_offline' ? 'DEPRECATED · OFFLINE' : 'DEPRECATED');
+            const statusClass = !node.isOnline ? 'node-badge-status offline' : 'node-badge-status';
+            const statusTitle = node.isOnline ? 'Manually deprecated' : escapeHtml(_formatOfflineTimestamp(node.lastOnlineAt));
+            const restoreBtn = node.deprecated
+              ? `<button type="button" class="btn-action btn-xs btn-restore-node" title="${node.isOnline ? 'Restore to top of Active list' : 'Clear deprecated flag so model restores when online'}">${node.isOnline ? 'Restore' : 'Undeprecate'}</button>`
+              : '';
+            const removeBtn = !node.isOnline
+              ? `<button type="button" class="btn-action btn-xs btn-remove-node" title="Remove offline model from saved list">Remove</button>`
+              : '';
+
+            return `
+              <div class="node-edit-item archived archived-node-row" data-model-name="${safeName}">
+                <div class="node-name-label" style="cursor:default;">
+                  <span class="tag ${clsName}">${safeName}</span>
+                  <span class="${statusClass}" title="${statusTitle}">${statusText}</span>
+                </div>
+                <div class="node-order-actions">
+                  ${restoreBtn}
+                  ${removeBtn}
+                </div>
+              </div>
+            `;
+          }).join('');
+
+      html += `
+        <details class="nodes-archived-drawer" id="liveNodesArchivedDrawer" ${isOpen ? 'open' : ''}>
+          <summary class="nodes-archived-summary">
+            <span><span class="nodes-archived-caret">▸</span>${summaryLabel}</span>
+          </summary>
+          <div class="nodes-archived-list">
+            ${purgeBarHtml}
+            ${archivedRowsHtml}
+          </div>
+        </details>
+      `;
+    }
+
+    return html;
   }
 
   /**
@@ -2099,6 +2190,7 @@ const UI = (() => {
     formatShortDate,
     renderSummary,
     renderServerStatus,
+    renderLiveNodesModalHtml,
     renderCrossCheck,
     renderHealth,
     renderCallsTable,

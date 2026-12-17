@@ -943,31 +943,58 @@ async def handle_server_status(request: web.Request) -> web.Response:
     try:
         async with aiohttp.ClientSession() as session:
             async with session.get(STATUS_API, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                if resp.status != 200:
+                    return web.json_response({"error": f"Upstream status API returned HTTP {resp.status}"}, status=502)
                 raw = await resp.json()
 
-        models = []
-        for m in raw:
-            if m.get("status") not in ("online",):
-                continue
-            name = m.get("model_name") or m.get("container", "?")
-            latest = m.get("latest", {})
-            if isinstance(latest.get("num_requests_running"), dict):
-                running, tok_s = 0, 0.0
-            else:
-                running = latest.get("num_requests_running", 0)
-                tok_s = latest.get("generation_tokens_rate", 0.0)
-            models.append({
-                "name": name,
-                "status": m.get("status", "unknown"),
-                "running": running,
-                "tokens_per_s": tok_s,
-                "kv_cache": latest.get("kv_cache_usage_perc", 0),
-                "waiting": latest.get("num_requests_waiting", 0),
-                "first_seen": m.get("first_seen", "?"),
-                "last_seen": m.get("last_seen", "?"),
-            })
+        if not isinstance(raw, list):
+            return web.json_response({"error": "Invalid upstream status payload"}, status=502)
 
-        return web.json_response({"models": models, "fetched_at": datetime.now(timezone.utc).isoformat()})
+        models = []
+        down_models = []
+        archived_models = []
+        for m in raw:
+            if not isinstance(m, dict):
+                continue
+            status = m.get("status")
+            raw_name = m.get("model_name") or m.get("container")
+            name = raw_name.strip() if isinstance(raw_name, str) else ""
+            if not name:
+                continue
+            if status == "online":
+                latest = m.get("latest")
+                if not isinstance(latest, dict):
+                    latest = {}
+                if isinstance(latest.get("num_requests_running"), dict):
+                    running, tok_s = 0, 0.0
+                else:
+                    running = latest.get("num_requests_running") or 0
+                    tok_s = latest.get("generation_tokens_rate") or 0.0
+                models.append({
+                    "name": name,
+                    "status": status,
+                    "running": running,
+                    "tokens_per_s": tok_s,
+                    "kv_cache": latest.get("kv_cache_usage_perc") or 0,
+                    "waiting": latest.get("num_requests_waiting") or 0,
+                    "first_seen": m.get("first_seen") or "",
+                    "last_seen": m.get("last_seen") or "",
+                })
+            elif status == "down":
+                down_models.append({
+                    "name": name,
+                    "status": "down",
+                    "last_seen": m.get("last_seen") or "",
+                })
+            elif status == "archived":
+                archived_models.append(name)
+
+        return web.json_response({
+            "models": models,
+            "down_models": down_models,
+            "archived_models": archived_models,
+            "fetched_at": datetime.now(timezone.utc).isoformat(),
+        })
     except Exception as e:
         return web.json_response({"error": str(e)}, status=502)
 

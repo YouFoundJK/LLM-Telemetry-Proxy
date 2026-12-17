@@ -80,6 +80,9 @@ High-throughput columnar sync endpoint (`columns` + `rows` matrix, optional gzip
 #### `GET /health` (or `/api/health`)
 Returns dashboard health and database maintenance metadata: `status`, `db_path`, `db_exists`, `db_size_mb`, `db_fingerprint`, `compaction_version`, `last_compaction_ts`, `db_backup_exists`, `db_backup_path`, `db_backup_size_mb`, and `dashboard_html`.
 
+#### `GET /api/server-status`
+Proxies live e-INFRA node telemetry (`STATUS_API`) and returns `models` (currently `online` nodes with queue depth, throughput, and KV cache usage), `down_models` (`down` nodes with `last_seen`), `archived_models` (`archived` model names), and `fetched_at`. Non-`200` or non-list upstream responses return `502`, and nameless records are filtered out.
+
 ---
 
 ### Cost & Model Configuration

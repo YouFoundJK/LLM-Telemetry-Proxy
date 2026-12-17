@@ -20,6 +20,7 @@
   <script src="static/js/api.js" defer></script>
   <script src="static/js/charts.js" defer></script>
   <script src="static/js/costs.js" defer></script>
+  <script src="static/js/live_nodes.js" defer></script>
   <script src="static/js/ui.js" defer></script>
   <script src="static/js/app.js" defer></script>
 </head>
@@ -891,15 +892,32 @@
 
     <!-- Edit Live Nodes Modal -->
     <div id="liveNodesModal" class="modal">
-      <div class="modal-content">
+      <div class="modal-content live-nodes-modal-content">
         <div class="modal-header">
           <h3>Customize Live Model Nodes</h3>
           <span class="close-btn" id="closeLiveNodesModalBtn">&times;</span>
         </div>
-        <div class="modal-body">
-          <p style="color:var(--text-muted); font-size:12px; margin-bottom:12px;">Toggle visibility and use arrows to prioritize the order of the model status cards.</p>
-          <div id="liveNodesListContainer" class="nodes-edit-list">
-            <!-- Dynamically populated -->
+        <div class="modal-body live-nodes-modal-body">
+          <p class="live-nodes-subtitle">New models appear at the top. Drag or use arrows to reorder, uncheck to hide, or deprecate old models.</p>
+          <div class="live-nodes-controls">
+            <div class="live-nodes-search-wrap">
+              <input type="text" id="liveNodesSearchInput" class="proxy-input live-nodes-search-input" placeholder="Filter models..." autocomplete="off">
+              <button type="button" id="liveNodesSearchClearBtn" class="live-nodes-search-clear" title="Clear filter" style="display:none;">&times;</button>
+            </div>
+            <div class="live-nodes-toolbar">
+              <span id="liveNodesStatsText" class="live-nodes-stats-text">0 visible · 0 active</span>
+              <div class="live-nodes-toolbar-actions">
+                <button type="button" id="liveNodesShowAllBtn" class="btn-action btn-xs">Show All</button>
+                <button type="button" id="liveNodesHideAllBtn" class="btn-action btn-xs">Hide All</button>
+                <button type="button" id="liveNodesDeprecateUncheckedBtn" class="btn-action btn-xs btn-warn-subtle" disabled>Deprecate Unchecked</button>
+              </div>
+            </div>
+            <div id="liveNodesPruneBanner" class="live-nodes-prune-banner" style="display:none;"></div>
+          </div>
+          <div class="nodes-edit-scroll" id="liveNodesScrollArea">
+            <div id="liveNodesListContainer" class="nodes-edit-list">
+              <!-- Dynamically populated -->
+            </div>
           </div>
         </div>
       </div>

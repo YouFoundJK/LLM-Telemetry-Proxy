@@ -19,8 +19,10 @@ const App = (() => {
     modelMapping: null,
     eInfraEnabled: true,
     liveNodesConfig: null,
-    allLiveModels: [],
-    allLiveModelsData: [],
+    lastServerStatusData: null,
+    liveNodesSearchQuery: '',
+    liveNodesArchivedOpen: false,
+    lastAutoPrunedNames: [],
     
     // Interval References
     intervals: {
@@ -646,7 +648,7 @@ const App = (() => {
     try {
       const savedNodes = localStorage.getItem('telemetry_dashboard_live_nodes_config');
       if (savedNodes) {
-        State.liveNodesConfig = JSON.parse(savedNodes);
+        State.liveNodesConfig = TelemetryLiveNodes.normalizeSavedConfig(JSON.parse(savedNodes));
       }
     } catch (e) {
       console.warn('Failed to load live nodes config', e);
@@ -1078,29 +1080,225 @@ const App = (() => {
       });
     }
 
-    const openEditLiveNodesBtn = document.getElementById('openEditLiveNodesBtn') || document.getElementById('editLiveNodesBtn');
+    setupLiveNodesModal();
+  }
+
+  function closeLiveNodesModal() {
+    const modal = document.getElementById('liveNodesModal');
+    if (!modal || !modal.classList.contains('open')) return;
+    modal.classList.remove('open');
+    State.liveNodesSearchQuery = '';
+    const searchInput = document.getElementById('liveNodesSearchInput');
+    const searchClearBtn = document.getElementById('liveNodesSearchClearBtn');
+    if (searchInput) searchInput.value = '';
+    if (searchClearBtn) searchClearBtn.style.display = 'none';
+  }
+
+  let serverStatusInFlight = null;
+  let isDraggingLiveNode = false;
+
+  function setupLiveNodesModal() {
+    const editLiveNodesBtn = document.getElementById('editLiveNodesBtn');
     const modal = document.getElementById('liveNodesModal');
     const closeBtn = document.getElementById('closeLiveNodesModalBtn');
+    const searchInput = document.getElementById('liveNodesSearchInput');
+    const searchClearBtn = document.getElementById('liveNodesSearchClearBtn');
+    const showAllBtn = document.getElementById('liveNodesShowAllBtn');
+    const hideAllBtn = document.getElementById('liveNodesHideAllBtn');
+    const deprecateUncheckedBtn = document.getElementById('liveNodesDeprecateUncheckedBtn');
+    const pruneBanner = document.getElementById('liveNodesPruneBanner');
+    const container = document.getElementById('liveNodesListContainer');
 
-    if (openEditLiveNodesBtn) {
-      openEditLiveNodesBtn.addEventListener('click', () => {
-        openLiveNodesModal();
-      });
+    if (editLiveNodesBtn) {
+      editLiveNodesBtn.addEventListener('click', openLiveNodesModal);
     }
-
-    if (closeBtn && modal) {
-      closeBtn.addEventListener('click', () => {
-        modal.classList.remove('open');
-      });
+    if (closeBtn) {
+      closeBtn.addEventListener('click', closeLiveNodesModal);
     }
-
     if (modal) {
-      window.addEventListener('click', (e) => {
-        if (e.target === modal) {
-          modal.classList.remove('open');
+      modal.addEventListener('mousedown', (e) => {
+        if (e.target === modal) closeLiveNodesModal();
+      });
+    }
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || !modal || !modal.classList.contains('open')) return;
+      if (State.liveNodesSearchQuery) {
+        State.liveNodesSearchQuery = '';
+        if (searchInput) searchInput.value = '';
+        if (searchClearBtn) searchClearBtn.style.display = 'none';
+        rebuildLiveNodesEditList();
+      } else {
+        closeLiveNodesModal();
+      }
+    });
+
+    if (searchInput) {
+      searchInput.addEventListener('input', (e) => {
+        State.liveNodesSearchQuery = e.target.value || '';
+        if (searchClearBtn) {
+          searchClearBtn.style.display = State.liveNodesSearchQuery ? 'inline-block' : 'none';
+        }
+        rebuildLiveNodesEditList();
+      });
+    }
+
+    if (searchClearBtn) {
+      searchClearBtn.addEventListener('click', () => {
+        State.liveNodesSearchQuery = '';
+        if (searchInput) {
+          searchInput.value = '';
+          searchInput.focus();
+        }
+        searchClearBtn.style.display = 'none';
+        rebuildLiveNodesEditList();
+      });
+    }
+
+    if (showAllBtn) {
+      showAllBtn.addEventListener('click', () => {
+        State.liveNodesConfig = TelemetryLiveNodes.setAllActiveVisibility(State.liveNodesConfig, getLiveOnlineNamesForActions(), true);
+        commitLiveNodesMutation();
+      });
+    }
+
+    if (hideAllBtn) {
+      hideAllBtn.addEventListener('click', () => {
+        State.liveNodesConfig = TelemetryLiveNodes.setAllActiveVisibility(State.liveNodesConfig, getLiveOnlineNamesForActions(), false);
+        commitLiveNodesMutation();
+      });
+    }
+
+    if (deprecateUncheckedBtn) {
+      deprecateUncheckedBtn.addEventListener('click', () => {
+        const res = TelemetryLiveNodes.deprecateUnchecked(State.liveNodesConfig, getLiveOnlineNamesForActions());
+        if (res.count > 0) {
+          State.liveNodesConfig = res.config;
+          commitLiveNodesMutation();
         }
       });
     }
+
+    if (pruneBanner) {
+      pruneBanner.addEventListener('click', (e) => {
+        if (e.target.closest('#dismissPruneBannerBtn')) {
+          State.lastAutoPrunedNames = [];
+          pruneBanner.style.display = 'none';
+        }
+      });
+    }
+
+    if (!container) return;
+
+    // Single delegated event handlers for the modal list (zero per-render listener churn)
+    container.addEventListener('change', (e) => {
+      if (!e.target.matches('input[type="checkbox"]')) return;
+      const row = e.target.closest('.active-node-row');
+      if (!row) return;
+      State.liveNodesConfig = TelemetryLiveNodes.setNodeVisibility(State.liveNodesConfig, row.dataset.modelName, e.target.checked);
+      commitLiveNodesMutation();
+    });
+
+    container.addEventListener('click', (e) => {
+      if (e.target.closest('#purgeOfflineNodesBtn')) {
+        const onlineNames = getLiveOnlineNamesForActions();
+        if (onlineNames === null) return;
+        const res = TelemetryLiveNodes.purgeOfflineNodes(State.liveNodesConfig, onlineNames);
+        if (res.count > 0) {
+          State.liveNodesConfig = res.config;
+          commitLiveNodesMutation();
+        }
+        return;
+      }
+
+      const btn = e.target.closest('button');
+      if (!btn) return;
+      const row = btn.closest('[data-model-name]');
+      if (!row) return;
+      const modelName = row.dataset.modelName;
+
+      if (btn.classList.contains('btn-top') || btn.classList.contains('btn-up') || btn.classList.contains('btn-down')) {
+        const dir = btn.classList.contains('btn-top') ? 'top' : (btn.classList.contains('btn-up') ? 'up' : 'down');
+        const btnClass = btn.classList.contains('btn-top') ? 'btn-top' : (btn.classList.contains('btn-up') ? 'btn-up' : 'btn-down');
+        State.liveNodesConfig = TelemetryLiveNodes.moveActiveNode(State.liveNodesConfig, modelName, dir, getLiveOnlineNamesForActions());
+        commitLiveNodesMutation({ modelName, btnClass });
+      } else if (btn.classList.contains('btn-deprecate')) {
+        State.liveNodesConfig = TelemetryLiveNodes.deprecateNode(State.liveNodesConfig, modelName);
+        commitLiveNodesMutation();
+      } else if (btn.classList.contains('btn-restore-node')) {
+        State.liveNodesConfig = TelemetryLiveNodes.restoreNode(State.liveNodesConfig, modelName);
+        commitLiveNodesMutation();
+      } else if (btn.classList.contains('btn-remove-node')) {
+        State.liveNodesConfig = TelemetryLiveNodes.removeNode(State.liveNodesConfig, modelName);
+        commitLiveNodesMutation();
+      }
+    });
+
+    container.addEventListener('toggle', (e) => {
+      if (e.target && e.target.id === 'liveNodesArchivedDrawer' && !State.liveNodesSearchQuery.trim()) {
+        State.liveNodesArchivedOpen = e.target.open;
+      }
+    }, true);
+
+    let draggedModelName = null;
+    const clearDragIndicators = () => {
+      container.querySelectorAll('.active-node-row').forEach(r => r.classList.remove('drag-over-top', 'drag-over-bottom'));
+    };
+
+    container.addEventListener('dragstart', (e) => {
+      const row = e.target.closest('.active-node-row');
+      if (!row || State.liveNodesSearchQuery.trim() || e.target.closest('button, input')) {
+        e.preventDefault();
+        return;
+      }
+      isDraggingLiveNode = true;
+      draggedModelName = row.dataset.modelName;
+      row.classList.add('dragging');
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', draggedModelName);
+      }
+    });
+
+    container.addEventListener('dragover', (e) => {
+      const row = e.target.closest('.active-node-row');
+      if (!row || !draggedModelName || draggedModelName === row.dataset.modelName) return;
+      e.preventDefault();
+      const rect = row.getBoundingClientRect();
+      const placeAfter = e.clientY > (rect.top + rect.height / 2);
+      clearDragIndicators();
+      row.classList.add(placeAfter ? 'drag-over-bottom' : 'drag-over-top');
+    });
+
+    container.addEventListener('dragleave', (e) => {
+      const row = e.target.closest('.active-node-row');
+      if (!row || (e.relatedTarget && row.contains(e.relatedTarget))) return;
+      row.classList.remove('drag-over-top', 'drag-over-bottom');
+    });
+
+    container.addEventListener('drop', (e) => {
+      const row = e.target.closest('.active-node-row');
+      if (!row) return;
+      e.preventDefault();
+      const targetName = row.dataset.modelName;
+      const rect = row.getBoundingClientRect();
+      const placeAfter = e.clientY > (rect.top + rect.height / 2);
+      const sourceName = draggedModelName || (e.dataTransfer && e.dataTransfer.getData('text/plain'));
+      clearDragIndicators();
+      draggedModelName = null;
+      isDraggingLiveNode = false;
+      if (sourceName && sourceName !== targetName) {
+        State.liveNodesConfig = TelemetryLiveNodes.reorderActiveNode(State.liveNodesConfig, sourceName, targetName, placeAfter);
+        commitLiveNodesMutation();
+      }
+    });
+
+    container.addEventListener('dragend', () => {
+      container.querySelectorAll('.active-node-row').forEach(r => r.classList.remove('dragging'));
+      clearDragIndicators();
+      draggedModelName = null;
+      isDraggingLiveNode = false;
+    });
   }
 
   /**
@@ -1363,12 +1561,34 @@ const App = (() => {
     }
   }
 
+  async function fetchAndSyncServerStatus() {
+    if (serverStatusInFlight) return serverStatusInFlight;
+    State.isServerStatusLoading = true;
+    serverStatusInFlight = (async () => {
+      try {
+        const data = await TelemetryAPI.getServerStatus();
+        reconcileLiveNodesWithServer(data);
+        if (State.eInfraEnabled) {
+          UI.renderServerStatus(data, State.liveNodesConfig);
+        }
+        const modal = document.getElementById('liveNodesModal');
+        if (modal && modal.classList.contains('open') && !isDraggingLiveNode) {
+          rebuildLiveNodesEditList();
+        }
+        return data;
+      } finally {
+        State.isServerStatusLoading = false;
+        serverStatusInFlight = null;
+      }
+    })();
+    return serverStatusInFlight;
+  }
+
   /**
    * Live Server Status Node fetcher
    */
   async function loadServerStatus() {
     if (document.hidden) return;
-    if (State.isServerStatusLoading) return;
     if (TelemetryAPI.isRateLimited && TelemetryAPI.isRateLimited()) return;
 
     if (!State.eInfraEnabled) {
@@ -1382,24 +1602,15 @@ const App = (() => {
       }
       return;
     }
-    
-    State.isServerStatusLoading = true;
+
     try {
-      const data = await TelemetryAPI.getServerStatus();
-      State.allLiveModelsData = data.models || [];
-      State.allLiveModels = (data.models || []).map(m => m.name);
-      
-      ensureLiveNodesConfig(State.allLiveModels);
-      
-      UI.renderServerStatus(data, State.liveNodesConfig);
+      await fetchAndSyncServerStatus();
     } catch (e) {
       if (!e.isThrottled) {
         console.error('Failed to load server status node data', e);
         const el = document.getElementById('serverStatus');
-        if (el) el.innerHTML = `<div class="tag tag-error" style="padding:10px;">Failed to query server status node: ${e.message}</div>`;
+        if (el) el.innerHTML = `<div class="tag tag-error" style="padding:10px;">Failed to query server status node: ${UI.escapeHtml(e.message)}</div>`;
       }
-    } finally {
-      State.isServerStatusLoading = false;
     }
   }
 
@@ -3472,44 +3683,85 @@ const App = (() => {
     }
   }
 
-  function ensureLiveNodesConfig(allFetchedNames) {
-    if (!State.liveNodesConfig) {
-      State.liveNodesConfig = [];
+  function getOnlineServerModels() {
+    return (State.lastServerStatusData && Array.isArray(State.lastServerStatusData.models))
+      ? State.lastServerStatusData.models
+      : [];
+  }
+
+  function reconcileLiveNodesWithServer(serverStatusData) {
+    State.lastServerStatusData = serverStatusData || null;
+    const res = TelemetryLiveNodes.reconcileConfig(State.liveNodesConfig, serverStatusData);
+    State.liveNodesConfig = res.config;
+    if (res.stats && res.stats.pruned && res.stats.pruned.length > 0) {
+      const seen = new Set(State.lastAutoPrunedNames);
+      res.stats.pruned.forEach(name => {
+        if (name && !seen.has(name)) {
+          seen.add(name);
+          State.lastAutoPrunedNames.push(name);
+        }
+      });
     }
-    
-    const config = State.liveNodesConfig;
-    const existingNames = new Set(config.map(n => n.name));
-    
-    let changed = false;
-    allFetchedNames.forEach(name => {
-      if (!existingNames.has(name)) {
-        config.push({
-          name: name,
-          visible: true
-        });
-        changed = true;
-      }
-    });
-    
-    if (changed) {
+    if (res.changed) {
       saveLiveNodesConfig();
     }
+  }
+
+  function getLiveOnlineNamesForActions() {
+    return TelemetryLiveNodes.hasLiveSnapshot(State.lastServerStatusData)
+      ? getOnlineServerModels().map(m => m.name)
+      : null;
   }
 
   function saveLiveNodesConfig() {
     localStorage.setItem('telemetry_dashboard_live_nodes_config', JSON.stringify(State.liveNodesConfig));
   }
 
+  function commitLiveNodesMutation(focusTarget = null) {
+    saveLiveNodesConfig();
+    rebuildLiveNodesEditList();
+    if (focusTarget && focusTarget.modelName) {
+      const container = document.getElementById('liveNodesListContainer');
+      if (container) {
+        const rows = container.querySelectorAll('.active-node-row');
+        for (const row of rows) {
+          if (row.dataset.modelName === focusTarget.modelName) {
+            const btn = row.querySelector(`.${focusTarget.btnClass}`);
+            if (btn && !btn.disabled) btn.focus();
+            break;
+          }
+        }
+      }
+    }
+    if (State.eInfraEnabled && State.lastServerStatusData) {
+      UI.renderServerStatus(State.lastServerStatusData, State.liveNodesConfig);
+    }
+  }
+
+  function setLiveNodesControlsDisabled(disabled) {
+    ['liveNodesSearchInput', 'liveNodesShowAllBtn', 'liveNodesHideAllBtn', 'liveNodesDeprecateUncheckedBtn'].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.disabled = Boolean(disabled);
+    });
+  }
+
   async function openLiveNodesModal() {
     const modal = document.getElementById('liveNodesModal');
     if (!modal) return;
-    
+
+    State.liveNodesSearchQuery = '';
+    const searchInput = document.getElementById('liveNodesSearchInput');
+    const searchClearBtn = document.getElementById('liveNodesSearchClearBtn');
+    if (searchInput) searchInput.value = '';
+    if (searchClearBtn) searchClearBtn.style.display = 'none';
+
     modal.classList.add('open');
-    
+
     const container = document.getElementById('liveNodesListContainer');
     if (!container) return;
-    
+
     if (!State.eInfraEnabled) {
+      setLiveNodesControlsDisabled(false);
       if (State.liveNodesConfig && State.liveNodesConfig.length > 0) {
         rebuildLiveNodesEditList();
       } else {
@@ -3517,31 +3769,30 @@ const App = (() => {
       }
       return;
     }
-    
+
+    setLiveNodesControlsDisabled(true);
     container.innerHTML = `
       <div style="display:flex; flex-direction:column; align-items:center; justify-content:center; padding: 30px; gap: 10px; color: var(--text-muted);">
         <div class="spinner"></div>
         <span>Syncing latest infrastructure nodes...</span>
       </div>
     `;
-    
+
     try {
-      const data = await TelemetryAPI.getServerStatus();
-      State.allLiveModelsData = data.models || [];
-      State.allLiveModels = (data.models || []).map(m => m.name);
-      
-      ensureLiveNodesConfig(State.allLiveModels);
-      
-      // Update background dashboard nodes list
-      UI.renderServerStatus(data, State.liveNodesConfig);
-      
-      rebuildLiveNodesEditList();
+      await fetchAndSyncServerStatus();
     } catch (e) {
       console.error('Failed to sync nodes for edit list', e);
       if (State.liveNodesConfig && State.liveNodesConfig.length > 0) {
         rebuildLiveNodesEditList();
       } else {
-        container.innerHTML = `<div class="tag tag-error" style="padding:10px; text-align:center;">Failed to sync online nodes: ${e.message}</div>`;
+        container.innerHTML = `<div class="tag tag-error" style="padding:10px; text-align:center;">Failed to sync online nodes: ${UI.escapeHtml(e.message)}</div>`;
+      }
+    } finally {
+      setLiveNodesControlsDisabled(false);
+      const depBtn = document.getElementById('liveNodesDeprecateUncheckedBtn');
+      if (depBtn && State.liveNodesConfig) {
+        const view = TelemetryLiveNodes.partitionForModal(State.liveNodesConfig, State.lastServerStatusData, State.liveNodesSearchQuery);
+        depBtn.disabled = view.counts.uncheckedActive === 0;
       }
     }
   }
@@ -3549,68 +3800,62 @@ const App = (() => {
   function rebuildLiveNodesEditList() {
     const container = document.getElementById('liveNodesListContainer');
     if (!container) return;
-    
-    const allFetched = State.allLiveModels || [];
-    if (!allFetched.length && (!State.liveNodesConfig || !State.liveNodesConfig.length)) {
+
+    const scrollArea = document.getElementById('liveNodesScrollArea');
+    const prevScrollTop = scrollArea ? scrollArea.scrollTop : 0;
+    const onlineModels = getOnlineServerModels();
+
+    if (onlineModels.length > 0 && State.liveNodesConfig === null) {
+      reconcileLiveNodesWithServer(State.lastServerStatusData);
+    }
+
+    const config = State.liveNodesConfig || [];
+    if (!config.length && !onlineModels.length) {
       container.innerHTML = '<div style="color:var(--text-muted); text-align:center; padding: 20px;">No active nodes fetched yet. Toggle Sync on to retrieve them.</div>';
       return;
     }
-    
-    if (allFetched.length) {
-      ensureLiveNodesConfig(allFetched);
+
+    const view = TelemetryLiveNodes.partitionForModal(config, State.lastServerStatusData, State.liveNodesSearchQuery);
+
+    const statsEl = document.getElementById('liveNodesStatsText');
+    if (statsEl) {
+      statsEl.textContent = `${view.counts.visibleActive} visible · ${view.counts.totalActive} active` +
+        (view.counts.totalArchived > 0 ? ` · ${view.counts.totalArchived} archived` : '');
     }
-    const config = State.liveNodesConfig || [];
-    
-    container.innerHTML = config.map((node, index) => {
-      return `
-        <div class="node-edit-item" data-index="${index}">
-          <input type="checkbox" id="chk_node_${index}" ${node.visible ? 'checked' : ''}>
-          <label class="node-name-label" for="chk_node_${index}">
-            <span class="tag ${UI.getModelClass(node.name)}">${node.name}</span>
-          </label>
-          <div class="node-order-actions">
-            <button class="btn-order btn-up" ${index === 0 ? 'disabled' : ''} title="Move Up">▲</button>
-            <button class="btn-order btn-down" ${index === config.length - 1 ? 'disabled' : ''} title="Move Down">▼</button>
-          </div>
-        </div>
-      `;
-    }).join('');
-    
-    // Attach listeners
-    container.querySelectorAll('.node-edit-item').forEach(item => {
-      const idx = parseInt(item.dataset.index);
-      const chk = item.querySelector('input[type="checkbox"]');
-      const btnUp = item.querySelector('.btn-up');
-      const btnDown = item.querySelector('.btn-down');
-      
-      chk.addEventListener('change', (e) => {
-        config[idx].visible = e.target.checked;
-        saveLiveNodesConfig();
-        UI.renderServerStatus({ models: State.allLiveModelsData }, State.liveNodesConfig);
-      });
-      
-      btnUp.addEventListener('click', () => {
-        if (idx > 0) {
-          const temp = config[idx];
-          config[idx] = config[idx - 1];
-          config[idx - 1] = temp;
-          saveLiveNodesConfig();
-          rebuildLiveNodesEditList();
-          UI.renderServerStatus({ models: State.allLiveModelsData }, State.liveNodesConfig);
-        }
-      });
-      
-      btnDown.addEventListener('click', () => {
-        if (idx < config.length - 1) {
-          const temp = config[idx];
-          config[idx] = config[idx + 1];
-          config[idx + 1] = temp;
-          saveLiveNodesConfig();
-          rebuildLiveNodesEditList();
-          UI.renderServerStatus({ models: State.allLiveModelsData }, State.liveNodesConfig);
-        }
-      });
+
+    const deprecateUncheckedBtn = document.getElementById('liveNodesDeprecateUncheckedBtn');
+    if (deprecateUncheckedBtn) {
+      deprecateUncheckedBtn.disabled = view.counts.uncheckedActive === 0;
+      deprecateUncheckedBtn.textContent = view.counts.uncheckedActive > 0
+        ? `Deprecate Unchecked (${view.counts.uncheckedActive})`
+        : 'Deprecate Unchecked';
+    }
+
+    const pruneBanner = document.getElementById('liveNodesPruneBanner');
+    if (pruneBanner) {
+      const pruned = State.lastAutoPrunedNames;
+      if (pruned.length > 0) {
+        const preview = pruned.slice(0, 3).map(UI.escapeHtml).join(', ');
+        const extra = pruned.length > 3 ? ` +${pruned.length - 3} more` : '';
+        const fullTitle = UI.escapeHtml(pruned.join(', '));
+        pruneBanner.style.display = 'flex';
+        pruneBanner.innerHTML = `
+          <span title="${fullTitle}">🧹 Auto-cleaned ${pruned.length} retired ${pruned.length === 1 ? 'model' : 'models'}: ${preview}${extra}</span>
+          <button type="button" id="dismissPruneBannerBtn" class="btn-action btn-xs" style="padding:1px 6px; height:20px;">Dismiss</button>
+        `;
+      } else {
+        pruneBanner.style.display = 'none';
+      }
+    }
+
+    container.innerHTML = UI.renderLiveNodesModalHtml(view, {
+      isSearchActive: Boolean((State.liveNodesSearchQuery || '').trim()),
+      archivedOpen: State.liveNodesArchivedOpen
     });
+
+    if (scrollArea) {
+      scrollArea.scrollTop = prevScrollTop;
+    }
   }
 
   return {

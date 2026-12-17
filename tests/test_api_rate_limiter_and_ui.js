@@ -21,7 +21,41 @@ assert.strictEqual(
 );
 console.log('PASS: UI.escapeHtml sanitizes correctly.\n');
 
-// --- Test 2: TelemetryAPI exports & mock 429 handling ---
+// --- Test 2: UI.renderLiveNodesModalHtml ---
+console.log('--- Test 2: UI.renderLiveNodesModalHtml rendering & XSS escaping ---');
+{
+  const view = {
+    active: [
+      { name: 'Gemma4', visible: true, deprecated: false, isNew: true, isFirstActive: true, isLastActive: false },
+      { name: '<img src=x onerror=alert(1)>', visible: false, deprecated: false, isNew: false, isFirstActive: false, isLastActive: true }
+    ],
+    archived: [
+      { name: 'Qwen3.8-27b', visible: false, deprecated: true, isOnline: false, statusKind: 'deprecated_offline', lastOnlineAt: Date.UTC(2026, 11, 15, 12, 0, 0) },
+      { name: 'OldEmbed:latest', visible: false, deprecated: true, isOnline: true, statusKind: 'deprecated', lastOnlineAt: 0 }
+    ],
+    counts: {
+      totalActive: 2,
+      visibleActive: 1,
+      uncheckedActive: 1,
+      totalArchived: 2,
+      offlineArchived: 1,
+      deprecatedOnline: 1
+    }
+  };
+  const html = UI.renderLiveNodesModalHtml(view, { isSearchActive: false, archivedOpen: false });
+  assert(!html.includes('<img src=x'), 'XSS payload must be HTML-escaped');
+  assert(html.includes('&lt;img src=x onerror=alert(1)&gt;'), 'Escaped model name must be rendered');
+  assert(html.includes('is-hidden'), 'Unchecked active row must have .is-hidden class');
+  assert(html.includes('Undeprecate'), 'deprecated_offline row must offer Undeprecate button');
+  assert(html.includes('node-badge-status offline'), 'deprecated_offline row must use .offline badge');
+  // Purge Offline button must be inside .nodes-archived-list, NOT inside <summary>
+  const summaryEnd = html.indexOf('</summary>');
+  const purgeIdx = html.indexOf('id="purgeOfflineNodesBtn"');
+  assert(summaryEnd !== -1 && purgeIdx > summaryEnd, 'Purge Offline button must be inside .nodes-archived-list after </summary>');
+}
+console.log('PASS: UI.renderLiveNodesModalHtml renders safely and accurately.\n');
+
+// --- Test 3: TelemetryAPI exports & mock 429 handling ---
 console.log('--- Test 2: TelemetryAPI API surface & rate limiter ---');
 assert.strictEqual(typeof TelemetryAPI.isRateLimited, 'function', 'isRateLimited should be a function');
 assert.strictEqual(typeof TelemetryAPI.getControlPanelBundle, 'function', 'getControlPanelBundle should be exported');
