@@ -837,7 +837,7 @@
     end
 
     subgraph Proxy Gateway [Port 9090]
-        Handler[AIOHTTP Proxy Handler]
+        Handler[Rust Axum + Tokio Proxy Handler]
         Sem[Concurrency Semaphore: 4 slots]
         Budget[Rolling Token Budget: 480M cap]
         Masker[Header Sanitizer]
@@ -858,7 +858,7 @@
     end
 
     subgraph Dashboard Server [Port 9118]
-        DashApp[AIOHTTP Dashboard Server]
+        DashApp[Lazy On-Demand Dashboard Server]
         API_Engine[Query Aggregation Engine]
         CostEngine[Dynamic Cost Calculator]
         ProcManager[Process Lifecycle Supervisor]
@@ -1112,42 +1112,33 @@
 </ol>
 <hr />
 <h2 id="high-performance-execution-storage-pipeline">⚡ High-Performance Execution &amp; Storage Pipeline</h2>
-<p>For perpetual 24/7 server deployments, the architecture integrates a dedicated multi-layer acceleration engine:</p>
+<p>For perpetual 24/7 server deployments, the proxy core (<code>crates/llm-proxy</code>) is compiled to a native Rust binary with a zero-idle-RAM on-demand Dashboard Supervisor (<code>DashGate</code>):</p>
 <pre class="mermaid"><code>flowchart LR
-    subgraph ExecutionLayer [Execution Runtime]
-        Bin[Pre-Compiled Native Binary - Nuitka ELF]
-        Py[Accelerated Python Engine]
+    subgraph RustCore [24/7 Native Rust Binary - target/release/llm-proxy]
+        Axum[Axum + Tokio Async Runtime]
+        Rustls[Rustls TLS + Connection Pool]
+        Mimalloc[mimalloc Global Allocator]
+        DashGate[Lazy DashGate Supervisor :9118]
     end
 
-    subgraph CoreAccelerators [Core Accelerators]
-        UV[uvloop - C / libuv Event Loop]
-        ORJ[orjson - Rust SIMD Serialization]
-        JEM[jemalloc - Anti-Fragmentation Allocator]
-        GCF[gc.freeze - Permanent Generation Lock]
-    end
-
-    subgraph StorageEngine [Tuned Storage Layer]
+    subgraph StorageEngine [Tuned SQLite WAL Layer]
+        Batch[Batched Async DB Writer]
         WAL[SQLite WAL Mode - Concurrent Readers/Writers]
-        MemCache[PRAGMA cache_size = -32000 - 32MB RAM Cache]
-        FastSync[PRAGMA synchronous = NORMAL - 90% Fewer fsyncs]
+        FastSync[PRAGMA synchronous = NORMAL]
     end
 
-    Bin --&gt; UV
-    Py --&gt; UV
-    UV --&gt; ORJ
-    ORJ --&gt; GCF
-    Bin --&gt; JEM
-    Py --&gt; JEM
-    GCF --&gt; WAL
-    WAL --&gt; MemCache
-    MemCache --&gt; FastSync</code></pre>
+    Axum --&gt; Rustls
+    Axum --&gt; Mimalloc
+    Axum --&gt; Batch
+    Batch --&gt; WAL
+    WAL --&gt; FastSync
+    DashGate -. "Wakes on HTTP / Auto-kills after 600s idle" .-&gt; DashPy[dashboard/server.py]</code></pre>
 <ol>
-<li><strong>Native Pre-Compilation</strong> <em>(experimental)</em>: Optional Nuitka compilation available, but benchmarking shows the Python script with <code>uvloop</code> + <code>orjson</code> achieves equivalent performance with lower memory usage since the proxy is I/O-bound.</li>
-<li><strong>C-Based Async Event Loop (<code>uvloop</code>)</strong>: Replaces standard Python asyncio with <code>libuv</code>, yielding 2x–3x higher request throughput.</li>
-<li><strong>Rust SIMD Serialization (<code>fast_json</code> / <code>orjson</code>)</strong>: Bypasses UTF-8 string allocations by parsing directly from incoming raw network bytes.</li>
-<li><strong>Anti-Fragmentation Memory Management (<code>jemalloc</code>)</strong>: Preloaded via <code>LD_PRELOAD</code> to prevent Linux <code>glibc malloc</code> heap fragmentation during months of continuous streaming allocations.</li>
-<li><strong>Permanent GC Freezing (<code>gc.freeze()</code>)</strong>: Moves all static routes, regexes, and pricing mappings into Python's permanent generation post-boot, stopping cyclic GC sweeps from scanning immutable memory.</li>
-<li><strong>Concurrent SQLite WAL Engine</strong>: Keeps disk I/O off the critical path using write-ahead logging, memory-mapped I/O, and in-memory temporary storage.</li>
+<li><strong>Native Rust Proxy (<code>crates/llm-proxy</code>)</strong>: Handles all inference forwarding, SSE streaming, FIFO/RPM limiting, canary circuit breaking, 4xx self-healing rewrites, and raw payload inspection in ~27 MB RSS.</li>
+<li><strong>Zero-Copy Streaming &amp; SIMD-Friendly Parsing</strong>: Deferred SSE chunk inspection and minimal allocations keep proxy-added TTFB overhead sub-millisecond.</li>
+<li><strong><code>mimalloc</code> Global Allocator</strong>: Prevents heap fragmentation over months of continuous streaming allocations.</li>
+<li><strong>Batched SQLite WAL Writer</strong>: Keeps disk I/O off the inference critical path using write-ahead logging and <code>PRAGMA synchronous = NORMAL</code>.</li>
+<li><strong>Lazy Dashboard Gatekeeper (<code>DashGate</code>)</strong>: Listens on <code>:9118</code>, spawns <code>dashboard/server.py</code> only when a browser/API client connects, and terminates it automatically after <code>600s</code> of inactivity.</li>
 </ol>
 
 

@@ -893,6 +893,10 @@
 
 <h1 id="analytics-dashboard">Analytics Dashboard</h1>
 <p>The <strong>Telemetry Dashboard</strong> (<code>http://localhost:9118</code>) is an interactive web application that provides real-time visibility into LLM usage, performance benchmarks, and cost breakdown.</p>
+<blockquote>
+<p>[!NOTE]
+Under the Rust <code>llm-proxy</code> supervisor (<code>DashGate</code>), port <code>9118</code> consumes <strong>0.0 MB</strong> of dashboard RAM when idle. Opening the UI in your browser automatically wakes <code>dashboard/server.py</code> on demand and auto-terminates it after <code>600s</code> of inactivity.</p>
+</blockquote>
 <hr />
 <h2 id="key-views-capabilities">🖥 Key Views &amp; Capabilities</h2>
 <h3 id="1-unified-control-plane">1. Unified Control Plane</h3>

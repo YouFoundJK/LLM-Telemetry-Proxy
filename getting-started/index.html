@@ -550,10 +550,10 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#1-start-the-proxy-gateway" class="md-nav__link">
+  <a href="#1-start-the-rust-proxy-gateway" class="md-nav__link">
     <span class="md-ellipsis">
       
-        1. Start the Proxy Gateway
+        1. Start the Rust Proxy Gateway
       
     </span>
   </a>
@@ -600,6 +600,23 @@
       
     </span>
   </a>
+  
+    <nav class="md-nav" aria-label="🧪 Verifying Instrumentation">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#automated-test-suite" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Automated Test Suite
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
       
@@ -830,10 +847,10 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#1-start-the-proxy-gateway" class="md-nav__link">
+  <a href="#1-start-the-rust-proxy-gateway" class="md-nav__link">
     <span class="md-ellipsis">
       
-        1. Start the Proxy Gateway
+        1. Start the Rust Proxy Gateway
       
     </span>
   </a>
@@ -881,6 +898,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="🧪 Verifying Instrumentation">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#automated-test-suite" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Automated Test Suite
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
     </ul>
@@ -908,13 +942,14 @@
 <hr />
 <h2 id="prerequisites">📋 Prerequisites</h2>
 <ul>
-<li><strong>Python</strong>: Version 3.10 or higher.</li>
+<li><strong>Rust &amp; Cargo</strong>: Stable Rust toolchain (<code>rustup</code>) + C linker (<code>build-essential</code> on Linux, MSVC Build Tools on Windows).</li>
+<li><strong>Python</strong>: Version 3.10+ (for the on-demand dashboard UI and <code>dashboard/db_compress.py</code>).</li>
 <li><strong>Operating System</strong>: Linux, macOS, or Windows.</li>
 <li><strong>Upstream API Key</strong>: API key for your target LLM provider (OpenAI, e-INFRA, OpenRouter, Together AI, etc.).</li>
 </ul>
 <hr />
 <h2 id="installation">📦 Installation</h2>
-<p>Clone the repository and set up a virtual environment:</p>
+<p>Clone the repository, install lightweight dashboard dependencies, and build the native Rust proxy:</p>
 <div class="tabbed-set tabbed-alternate" data-tabs="1:2"><input checked="checked" id="__tabbed_1_1" name="__tabbed_1" type="radio" /><input id="__tabbed_1_2" name="__tabbed_1" type="radio" /><div class="tabbed-labels"><label for="__tabbed_1_1">Linux / macOS</label><label for="__tabbed_1_2">Windows (PowerShell)</label></div>
 <div class="tabbed-content">
 <div class="tabbed-block">
@@ -923,8 +958,9 @@
 </span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>
 </span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>python3<span class="w"> </span>-m<span class="w"> </span>venv<span class="w"> </span>.venv
 </span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="nb">source</span><span class="w"> </span>.venv/bin/activate
-</span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>
-</span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>pip<span class="w"> </span>install<span class="w"> </span>-r<span class="w"> </span>requirements.txt
+</span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>pip<span class="w"> </span>install<span class="w"> </span>-r<span class="w"> </span>requirements.txt
+</span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>
+</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>./start.sh<span class="w"> </span>build
 </span></code></pre></div>
 </div>
 <div class="tabbed-block">
@@ -933,8 +969,9 @@
 </span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>
 </span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a><span class="n">python</span> <span class="n">-m</span> <span class="n">venv</span> <span class="p">.</span><span class="n">venv</span>
 </span><span id="__span-1-5"><a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="p">.</span><span class="n">venv</span><span class="p">\</span><span class="n">Scripts</span><span class="p">\</span><span class="n">Activate</span><span class="p">.</span><span class="n">ps1</span>
-</span><span id="__span-1-6"><a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a>
-</span><span id="__span-1-7"><a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="n">pip</span> <span class="n">install</span> <span class="n">-r</span> <span class="n">requirements</span><span class="p">.</span><span class="n">txt</span>
+</span><span id="__span-1-6"><a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a><span class="n">pip</span> <span class="n">install</span> <span class="n">-r</span> <span class="n">requirements</span><span class="p">.</span><span class="n">txt</span>
+</span><span id="__span-1-7"><a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a>
+</span><span id="__span-1-8"><a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a><span class="n">cargo</span> <span class="n">build</span> <span class="p">-</span><span class="n">-release</span> <span class="n">-p</span> <span class="n">llm-proxy</span>
 </span></code></pre></div>
 </div>
 </div>
@@ -942,30 +979,33 @@
 <hr />
 <h2 id="running-the-services">🚀 Running the Services</h2>
 <h3 id="unified-service-launcher-startsh">Unified Service Launcher (<code>start.sh</code>)</h3>
-<p>The repository includes a control script <code>start.sh</code> (which proxies to <code>dashboard/dashboard.sh</code>) to start, stop, restart, and monitor services.</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="c1"># Start both Dashboard (:9118) and Proxy Gateway (:9090)</span>
-</span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>./start.sh<span class="w"> </span>start<span class="w"> </span>--with-proxy
+<p>The repository includes <code>start.sh</code> as an interactive Control Center and scriptable CLI supervisor for the Rust proxy (<code>:9090</code>) and lazy Dashboard Gatekeeper (<code>:9118</code>).</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="c1"># Start Rust Proxy (:9090) + Lazy Dashboard Gatekeeper (:9118)</span>
+</span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>./start.sh<span class="w"> </span>start
 </span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a>
-</span><span id="__span-2-4"><a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a><span class="c1"># Optional: Build experimental Nuitka binary (not recommended — see Maintenance docs)</span>
-</span><span id="__span-2-5"><a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a><span class="c1"># ./start.sh build</span>
+</span><span id="__span-2-4"><a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a><span class="c1"># Force rebuild native binary (-C target-cpu=native)</span>
+</span><span id="__span-2-5"><a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a>./start.sh<span class="w"> </span>build<span class="w"> </span>--force
 </span><span id="__span-2-6"><a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a>
-</span><span id="__span-2-7"><a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a><span class="c1"># View service health and listening PIDs</span>
+</span><span id="__span-2-7"><a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a><span class="c1"># View service health, RSS memory, and listening PIDs</span>
 </span><span id="__span-2-8"><a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a>./start.sh<span class="w"> </span>status
 </span><span id="__span-2-9"><a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a>
 </span><span id="__span-2-10"><a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a><span class="c1"># View the Dashboard web URL</span>
 </span><span id="__span-2-11"><a id="__codelineno-2-11" name="__codelineno-2-11" href="#__codelineno-2-11"></a>./start.sh<span class="w"> </span>url
 </span><span id="__span-2-12"><a id="__codelineno-2-12" name="__codelineno-2-12" href="#__codelineno-2-12"></a>
 </span><span id="__span-2-13"><a id="__codelineno-2-13" name="__codelineno-2-13" href="#__codelineno-2-13"></a><span class="c1"># View recent Proxy logs</span>
-</span><span id="__span-2-14"><a id="__codelineno-2-14" name="__codelineno-2-14" href="#__codelineno-2-14"></a>./start.sh<span class="w"> </span>proxy<span class="w"> </span>logs<span class="w"> </span><span class="m">50</span>
+</span><span id="__span-2-14"><a id="__codelineno-2-14" name="__codelineno-2-14" href="#__codelineno-2-14"></a>./start.sh<span class="w"> </span>logs<span class="w"> </span>proxy<span class="w"> </span><span class="m">50</span>
 </span><span id="__span-2-15"><a id="__codelineno-2-15" name="__codelineno-2-15" href="#__codelineno-2-15"></a>
-</span><span id="__span-2-16"><a id="__codelineno-2-16" name="__codelineno-2-16" href="#__codelineno-2-16"></a><span class="c1"># Stop all running services</span>
-</span><span id="__span-2-17"><a id="__codelineno-2-17" name="__codelineno-2-17" href="#__codelineno-2-17"></a>./start.sh<span class="w"> </span>stop<span class="w"> </span>--all
+</span><span id="__span-2-16"><a id="__codelineno-2-16" name="__codelineno-2-16" href="#__codelineno-2-16"></a><span class="c1"># Run Rust + Dashboard verification test suite</span>
+</span><span id="__span-2-17"><a id="__codelineno-2-17" name="__codelineno-2-17" href="#__codelineno-2-17"></a>./start.sh<span class="w"> </span><span class="nb">test</span>
+</span><span id="__span-2-18"><a id="__codelineno-2-18" name="__codelineno-2-18" href="#__codelineno-2-18"></a>
+</span><span id="__span-2-19"><a id="__codelineno-2-19" name="__codelineno-2-19" href="#__codelineno-2-19"></a><span class="c1"># Stop all running services</span>
+</span><span id="__span-2-20"><a id="__codelineno-2-20" name="__codelineno-2-20" href="#__codelineno-2-20"></a>./start.sh<span class="w"> </span>stop
 </span></code></pre></div>
 <hr />
 <h3 id="manual-process-execution">Manual Process Execution</h3>
-<p>You can run the proxy gateway and dashboard server independently:</p>
-<h4 id="1-start-the-proxy-gateway">1. Start the Proxy Gateway</h4>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>python<span class="w"> </span>proxy/llm_telemetry_proxy.py<span class="w"> </span><span class="se">\</span>
+<p>You can run the Rust proxy binary and dashboard server independently:</p>
+<h4 id="1-start-the-rust-proxy-gateway">1. Start the Rust Proxy Gateway</h4>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>./target/release/llm-proxy<span class="w"> </span><span class="se">\</span>
 </span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="w">  </span>--port<span class="w"> </span><span class="m">9090</span><span class="w"> </span><span class="se">\</span>
 </span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="w">  </span>--host<span class="w"> </span><span class="m">0</span>.0.0.0<span class="w"> </span><span class="se">\</span>
 </span><span id="__span-3-4"><a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a><span class="w">  </span>--upstream<span class="w"> </span>https://api.openai.com/v1
@@ -1108,9 +1148,16 @@
 <ol>
 <li>Open <code>http://localhost:9118</code> to see the new call reflected in the real-time summary cards and latency charts.</li>
 <li>Or query SQLite directly using the CLI helper:
-   <div class="language-bash highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a>python<span class="w"> </span>proxy/llm_telemetry_query.py<span class="w"> </span>--recent<span class="w"> </span><span class="m">1</span>
+   <div class="language-bash highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a>python<span class="w"> </span>dashboard/telemetry_query.py<span class="w"> </span>--recent<span class="w"> </span><span class="m">1</span>
 </span></code></pre></div></li>
 </ol>
+<h3 id="automated-test-suite">Automated Test Suite</h3>
+<p>Verify both the Rust proxy/DashGate suite and the Dashboard/DB compaction suite:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-10-1"><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a>./start.sh<span class="w"> </span><span class="nb">test</span>
+</span><span id="__span-10-2"><a id="__codelineno-10-2" name="__codelineno-10-2" href="#__codelineno-10-2"></a><span class="c1"># Or directly:</span>
+</span><span id="__span-10-3"><a id="__codelineno-10-3" name="__codelineno-10-3" href="#__codelineno-10-3"></a>cargo<span class="w"> </span><span class="nb">test</span><span class="w"> </span>--workspace<span class="w"> </span>--release
+</span><span id="__span-10-4"><a id="__codelineno-10-4" name="__codelineno-10-4" href="#__codelineno-10-4"></a>python<span class="w"> </span>-m<span class="w"> </span>unittest<span class="w"> </span>discover<span class="w"> </span>-s<span class="w"> </span>tests<span class="w"> </span>-p<span class="w"> </span><span class="s2">"test_*.py"</span>
+</span></code></pre></div>
 
 
 

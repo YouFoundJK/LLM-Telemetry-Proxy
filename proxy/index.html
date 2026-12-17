@@ -653,55 +653,22 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#5-247-production-engine-native-c-extension-acceleration" class="md-nav__link">
+  <a href="#5-247-rust-production-engine-statistical-soak-benchmarking" class="md-nav__link">
     <span class="md-ellipsis">
       
-        5. 24/7 Production Engine &amp; Native C-Extension Acceleration
+        5. 24/7 Rust Production Engine &amp; Statistical Soak Benchmarking
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="5. 24/7 Production Engine &amp; Native C-Extension Acceleration">
+    <nav class="md-nav" aria-label="5. 24/7 Rust Production Engine &amp; Statistical Soak Benchmarking">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#production-accelerators-compilation-modes" class="md-nav__link">
+  <a href="#soak-benchmarking-bench-harness" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Production Accelerators &amp; Compilation Modes
-      
-    </span>
-  </a>
-  
-</li>
-        
-          <li class="md-nav__item">
-  <a href="#measured-production-footprint" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Measured Production Footprint
-      
-    </span>
-  </a>
-  
-</li>
-        
-          <li class="md-nav__item">
-  <a href="#compiling-native-c-extension-modules" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Compiling Native C-Extension Modules
-      
-    </span>
-  </a>
-  
-</li>
-        
-          <li class="md-nav__item">
-  <a href="#benchmarking-profiling-tool-benchmark_monitorpy" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Benchmarking &amp; Profiling Tool (benchmark_monitor.py)
+        Soak Benchmarking (bench-harness)
       
     </span>
   </a>
@@ -940,55 +907,22 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#5-247-production-engine-native-c-extension-acceleration" class="md-nav__link">
+  <a href="#5-247-rust-production-engine-statistical-soak-benchmarking" class="md-nav__link">
     <span class="md-ellipsis">
       
-        5. 24/7 Production Engine &amp; Native C-Extension Acceleration
+        5. 24/7 Rust Production Engine &amp; Statistical Soak Benchmarking
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="5. 24/7 Production Engine &amp; Native C-Extension Acceleration">
+    <nav class="md-nav" aria-label="5. 24/7 Rust Production Engine &amp; Statistical Soak Benchmarking">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#production-accelerators-compilation-modes" class="md-nav__link">
+  <a href="#soak-benchmarking-bench-harness" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Production Accelerators &amp; Compilation Modes
-      
-    </span>
-  </a>
-  
-</li>
-        
-          <li class="md-nav__item">
-  <a href="#measured-production-footprint" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Measured Production Footprint
-      
-    </span>
-  </a>
-  
-</li>
-        
-          <li class="md-nav__item">
-  <a href="#compiling-native-c-extension-modules" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Compiling Native C-Extension Modules
-      
-    </span>
-  </a>
-  
-</li>
-        
-          <li class="md-nav__item">
-  <a href="#benchmarking-profiling-tool-benchmark_monitorpy" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Benchmarking &amp; Profiling Tool (benchmark_monitor.py)
+        Soak Benchmarking (bench-harness)
       
     </span>
   </a>
@@ -1148,96 +1082,17 @@
 <h4 id="sse-live-streaming">SSE Live Streaming</h4>
 <p>The proxy offers a Server-Sent Events (SSE) feed at <code>/v1/raw-log/stream</code> that transmits structured JSON payloads to the connected Payload Inspector UI with zero polling overhead.</p>
 <hr />
-<h3 id="5-247-production-engine-native-c-extension-acceleration">5. 24/7 Production Engine &amp; Native C-Extension Acceleration</h3>
-<p>For permanent server deployments with minimal CPU and RAM footprints, the proxy combines native C/Rust runtime accelerators with Nuitka Native C-Extension compilation (<code>--module</code>):</p>
-<h4 id="production-accelerators-compilation-modes">Production Accelerators &amp; Compilation Modes</h4>
-<table>
-<thead>
-<tr>
-<th style="text-align: left;">Accelerator</th>
-<th style="text-align: left;">Impact</th>
-<th style="text-align: left;">How</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td style="text-align: left;"><strong>Native C-Extensions (<code>.so</code>)</strong></td>
-<td style="text-align: left;">Native C machine code for routing, parsing, streaming, and DB logging</td>
-<td style="text-align: left;"><code>./start.sh build</code> (Nuitka <code>--module</code>) — compiled to <code>dist/modules/</code></td>
-</tr>
-<tr>
-<td style="text-align: left;"><strong><code>uvloop</code></strong> (C / <code>libuv</code>)</td>
-<td style="text-align: left;">2x–3x async I/O socket throughput</td>
-<td style="text-align: left;"><code>pip install uvloop</code> — auto-detected at startup</td>
-</tr>
-<tr>
-<td style="text-align: left;"><strong><code>orjson</code></strong> (Rust SIMD)</td>
-<td style="text-align: left;">5x–10x faster JSON serialization</td>
-<td style="text-align: left;"><code>pip install orjson</code> — auto-detected at startup</td>
-</tr>
-<tr>
-<td style="text-align: left;"><strong><code>jemalloc</code></strong></td>
-<td style="text-align: left;">Zero Linux <code>glibc malloc</code> heap fragmentation</td>
-<td style="text-align: left;"><code>sudo apt install libjemalloc2</code> — auto-preloaded by <code>start.sh</code></td>
-</tr>
-</tbody>
-</table>
-<h4 id="measured-production-footprint">Measured Production Footprint</h4>
-<table>
-<thead>
-<tr>
-<th style="text-align: left;">Metric</th>
-<th style="text-align: left;">Python Script</th>
-<th style="text-align: left;">Native C-Modules (<code>.so</code>)</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td style="text-align: left;"><strong>Execution Path</strong></td>
-<td style="text-align: left;">Bytecode eval loop</td>
-<td style="text-align: left;">Native compiled C machine code</td>
-</tr>
-<tr>
-<td style="text-align: left;"><strong>Idle RAM (RSS)</strong></td>
-<td style="text-align: left;">~69 MB</td>
-<td style="text-align: left;"><strong>~35–45 MB</strong></td>
-</tr>
-<tr>
-<td style="text-align: left;"><strong>Peak RAM (under load)</strong></td>
-<td style="text-align: left;">~72 MB</td>
-<td style="text-align: left;"><strong>~45–50 MB</strong></td>
-</tr>
-<tr>
-<td style="text-align: left;"><strong>Memory Creep</strong></td>
-<td style="text-align: left;">&lt; 5 MB/hour</td>
-<td style="text-align: left;"><strong>&lt; 2 MB/hour</strong></td>
-</tr>
-<tr>
-<td style="text-align: left;"><strong>Active OS Threads</strong></td>
-<td style="text-align: left;">2</td>
-<td style="text-align: left;">2</td>
-</tr>
-<tr>
-<td style="text-align: left;"><strong>Open FDs</strong></td>
-<td style="text-align: left;">28</td>
-<td style="text-align: left;">28</td>
-</tr>
-</tbody>
-</table>
-<h4 id="compiling-native-c-extension-modules">Compiling Native C-Extension Modules</h4>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="c1"># Compile proxy modules to native .so shared libraries</span>
-</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>./start.sh<span class="w"> </span>build
-</span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>
-</span><span id="__span-5-4"><a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a><span class="c1"># Restart proxy (automatically prioritizes compiled .so modules)</span>
-</span><span id="__span-5-5"><a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a>./start.sh<span class="w"> </span>proxy<span class="w"> </span>restart
-</span></code></pre></div>
-<h4 id="benchmarking-profiling-tool-benchmark_monitorpy">Benchmarking &amp; Profiling Tool (<code>benchmark_monitor.py</code>)</h4>
-<p>A standalone profiler is included in <code>scripts/benchmark_monitor.py</code> to sample real-time RSS memory, CPU%, threads, open sockets, and response latencies:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="c1"># Profile current proxy for 30 minutes</span>
-</span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>python<span class="w"> </span>scripts/benchmark_monitor.py<span class="w"> </span>record<span class="w"> </span>--output<span class="w"> </span>baseline.csv<span class="w"> </span>--duration<span class="w"> </span><span class="m">1800</span>
-</span><span id="__span-6-3"><a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a>
-</span><span id="__span-6-4"><a id="__codelineno-6-4" name="__codelineno-6-4" href="#__codelineno-6-4"></a><span class="c1"># Compare two benchmark recordings</span>
-</span><span id="__span-6-5"><a id="__codelineno-6-5" name="__codelineno-6-5" href="#__codelineno-6-5"></a>python<span class="w"> </span>scripts/benchmark_monitor.py<span class="w"> </span>compare<span class="w"> </span>baseline.csv<span class="w"> </span>native.csv
+<h3 id="5-247-rust-production-engine-statistical-soak-benchmarking">5. 24/7 Rust Production Engine &amp; Statistical Soak Benchmarking</h3>
+<p>The proxy gateway (<code>crates/llm-proxy</code>) is a ground-up Rust implementation built on <code>tokio</code>, <code>axum</code>, <code>rustls</code>, batched <code>rusqlite</code> WAL, and <code>mimalloc</code>:</p>
+<ul>
+<li><strong>Low Memory Footprint</strong>: Runs 24/7 in <strong>~27 MB RSS</strong> with zero garbage collection pauses.</li>
+<li><strong>Lazy Dashboard Supervision (<code>DashGate</code>)</strong>: Keeps <code>dashboard/server.py</code> at <strong>0.0 MB</strong> when idle and auto-kills it after 600s of inactivity.</li>
+<li><strong>Native CPU Tuning</strong>: Built via <code>./start.sh build</code> with <code>RUSTFLAGS="-C target-cpu=native"</code>.</li>
+</ul>
+<h4 id="soak-benchmarking-bench-harness">Soak Benchmarking (<code>bench-harness</code>)</h4>
+<p>Run a zero-token statistical soak test against the built-in <code>mock-upstream</code>:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="c1"># 30-minute soak test (1800s measurement + 120s warmup)</span>
+</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>cargo<span class="w"> </span>run<span class="w"> </span>--release<span class="w"> </span>-p<span class="w"> </span>bench-harness<span class="w"> </span>--<span class="w"> </span>soak<span class="w"> </span>--duration<span class="w"> </span><span class="m">1800</span><span class="w"> </span>--warmup<span class="w"> </span><span class="m">120</span><span class="w"> </span>--concurrency<span class="w"> </span><span class="m">12</span><span class="w"> </span>--output-dir<span class="w"> </span>target/bench_results
 </span></code></pre></div>
 
 
