@@ -702,6 +702,28 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#get-apiquerybulk" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        GET /api/query/bulk
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#get-health-or-apihealth" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        GET /health (or /api/health)
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -925,6 +947,28 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#get-apiquerybulk" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        GET /api/query/bulk
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#get-health-or-apihealth" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        GET /health (or /api/health)
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -1124,6 +1168,10 @@
 - <code>group_by</code> <em>(string)</em>: <code>model</code>, <code>hour</code>, <code>day</code>, <code>call_type</code>.
 - <code>errors_only</code> <em>(boolean)</em>: <code>true</code> to filter only failed requests.
 - <code>limit</code> <em>(integer)</em>: Maximum records when returning raw call lists (default <code>1000</code>).</p>
+<h4 id="get-apiquerybulk"><code>GET /api/query/bulk</code></h4>
+<p>High-throughput columnar sync endpoint (<code>columns</code> + <code>rows</code> matrix, optional gzip) used by the browser IndexedDB Data Lake. Reads rows and <code>db_fingerprint</code> inside a single <code>BEGIN DEFERRED</code> WAL snapshot and supports incremental delta sync via <code>since_id</code> (or <code>since_ts</code>, <code>from</code>, <code>to</code>, <code>model</code>, <code>call_type</code>, <code>errors_only</code>, <code>limit</code>).</p>
+<h4 id="get-health-or-apihealth"><code>GET /health</code> (or <code>/api/health</code>)</h4>
+<p>Returns dashboard health and database maintenance metadata: <code>status</code>, <code>db_path</code>, <code>db_exists</code>, <code>db_size_mb</code>, <code>db_fingerprint</code>, <code>compaction_version</code>, <code>last_compaction_ts</code>, <code>db_backup_exists</code>, <code>db_backup_path</code>, <code>db_backup_size_mb</code>, and <code>dashboard_html</code>.</p>
 <hr />
 <h3 id="cost-model-configuration">Cost &amp; Model Configuration</h3>
 <h4 id="get-apicosts"><code>GET /api/costs</code></h4>
@@ -1174,7 +1222,7 @@
 <tr>
 <td style="text-align: left;"><code>POST</code></td>
 <td style="text-align: left;"><code>/api/db/compress</code></td>
-<td style="text-align: left;">Triggers the database compression script <code>proxy/db_compress.py</code>.</td>
+<td style="text-align: left;">Triggers 30-day rollup compaction (<code>proxy/db_compress.py</code>). Supports <code>?dry_run=1</code> and <code>keep_backup</code> (default <code>true</code>, retaining <code>llm_telemetry.db.bak</code>).</td>
 </tr>
 </tbody>
 </table>

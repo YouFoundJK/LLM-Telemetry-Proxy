@@ -651,6 +651,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#7-control-panel-one-click-database-compaction" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7. Control Panel &amp; One-Click Database Compaction
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -822,6 +833,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#7-control-panel-one-click-database-compaction" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7. Control Panel &amp; One-Click Database Compaction
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -892,6 +914,12 @@
 - Dedicated reasoning trace tab for DeepSeek / o1 / thinking models.
 - Structured view of function / tool call arguments.
 - Filter by model, status code, or keyword search.</p>
+<hr />
+<h3 id="7-control-panel-one-click-database-compaction">7. Control Panel &amp; One-Click Database Compaction</h3>
+<p>Located in the <strong>Control Panel -&gt; Database Maintenance</strong> card:
+- <strong>30-Day Retention + 30-Day Historical Rollups</strong>: Keeps the most recent 30 days of calls untouched at per-call granularity and rolls up older data into 30-day summary buckets.
+- <strong>Automatic Pre-Compression Backup (<code>.db.bak</code>)</strong>: Clicking <strong>Run Database Compression (<code>db_compress.py</code>)</strong> creates and verifies a WAL-safe online backup (<code>data/llm_telemetry.db.bak</code>) before modifying any rows, retains it on disk, and displays its status and size in the card.
+- <strong>Automatic Cache Sync</strong>: Bumps <code>db_fingerprint</code> on compaction so connected browsers automatically clear stale IndexedDB entries and re-sync the compacted dataset.</p>
 
 
 
