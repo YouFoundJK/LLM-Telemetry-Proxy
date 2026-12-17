@@ -198,6 +198,39 @@ console.log('=== Starting Telemetry Charts Smart Model Aggregation Tests ===\n')
   console.log('PASS: Metric toggling dynamically includes/excludes models based on active usage.');
 }
 
+// -------------------------------------------------------------
+// Test 7: DST-Safe & 30-Day Rollup Bucket Alignment
+// -------------------------------------------------------------
+{
+  console.log('\n--- Test 7: DST-safe UTC bucketing and 30-day rollup alignment ---');
+  let chartConfig = null;
+  global.document.getElementById = (id) => (id === 'tokenChart' ? {} : null);
+  global.Chart = function(ctx, config) {
+    chartConfig = config;
+    this.destroy = () => {};
+  };
+
+  // Multi-month series crossing October DST transition with 30-day rollup rows + recent raw row
+  const calls = [
+    { timestamp: '2026-07-30T00:00:00+00:00', model: 'glm-5.2', input_tokens: 100000, output_tokens: 20000, calls_count: 500 },
+    { timestamp: '2026-08-29T00:00:00+00:00', model: 'glm-5.2', input_tokens: 120000, output_tokens: 25000, calls_count: 600 },
+    { timestamp: '2026-09-28T00:00:00+00:00', model: 'glm-5.2', input_tokens: 140000, output_tokens: 30000, calls_count: 700 },
+    { timestamp: '2026-10-28T00:00:00+00:00', model: 'glm-5.2', input_tokens: 160000, output_tokens: 35000, calls_count: 800 },
+    { timestamp: '2026-11-27T00:00:00+00:00', model: 'glm-5.2', input_tokens: 180000, output_tokens: 40000, calls_count: 900 },
+    { timestamp: '2026-12-15T14:30:00+00:00', model: 'glm-5.2', input_tokens: 5000, output_tokens: 1000, calls_count: 1 }
+  ];
+
+  const intervalMin = TelemetryCharts.getIntervalMinutes(calls);
+  assert.strictEqual(intervalMin, 43200, 'Multi-month rollup range must use 30-day (43200 min) buckets');
+
+  TelemetryCharts.renderTokenChart(calls, 'input');
+  assert.notStrictEqual(chartConfig, null);
+  const sumRendered = chartConfig.data.datasets[0].data.reduce((a, b) => a + b, 0);
+  const expectedSum = 100000 + 120000 + 140000 + 160000 + 180000 + 5000;
+  assert.strictEqual(sumRendered, expectedSum, 'All tokens across DST transitions must land in buckets with zero loss');
+  console.log('PASS: DST-safe 30-day bucketing preserves 100% of tokens with zero sawtooth drops.');
+}
+
 console.log('\n=========================================');
 console.log('ALL CHART MODEL AGGREGATION TESTS PASSED!');
 console.log('=========================================');

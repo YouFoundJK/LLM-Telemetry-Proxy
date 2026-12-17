@@ -248,6 +248,9 @@ const TelemetryCharts = (() => {
     renderErrorChart(calls, timeRange);
   }
 
+  const BASE_EPOCH_MS = Date.UTC(2026, 0, 1, 0, 0, 0);
+  const THIRTY_DAYS_MIN = 1440 * 30; // 43200 minutes
+
   /**
    * Helper to calculate bucket interval in minutes based on total timespan of data.
    */
@@ -269,35 +272,24 @@ const TelemetryCharts = (() => {
     if (spanHours <= 6.5) return 30;       // 6 hour range -> 30 min resolution
     if (spanHours <= 25) return 60;        // 24 hour range -> 1 hour resolution
     if (spanHours <= 24 * 7.5) return 360; // 7 day range -> 6 hour resolution
+    const hasRollups = (calls || []).some(c => (c.calls_count || 1) > 1);
+    if (spanHours > 24 * 45 && (hasRollups || spanHours > 24 * 120)) {
+      return THIRTY_DAYS_MIN;              // multi-month / rollup range -> 30-day aligned buckets
+    }
     return 1440;                           // larger -> 1 day resolution
   }
 
   /**
-   * Helper to round a timestamp down to the nearest bucket interval.
+   * Helper to round a timestamp down to the nearest UTC-aligned bucket interval (DST-safe).
    */
   function getBucketKey(timestamp, intervalMinutes) {
-    const d = new Date(timestamp);
-    if (intervalMinutes < 60) {
-      const minutes = d.getMinutes();
-      const roundedMinutes = Math.floor(minutes / intervalMinutes) * intervalMinutes;
-      d.setMinutes(roundedMinutes);
-      d.setSeconds(0);
-      d.setMilliseconds(0);
-    } else if (intervalMinutes < 1440) {
-      const hours = d.getHours();
-      const intervalHours = intervalMinutes / 60;
-      const roundedHours = Math.floor(hours / intervalHours) * intervalHours;
-      d.setHours(roundedHours);
-      d.setMinutes(0);
-      d.setSeconds(0);
-      d.setMilliseconds(0);
-    } else {
-      d.setHours(0);
-      d.setMinutes(0);
-      d.setSeconds(0);
-      d.setMilliseconds(0);
+    const ms = new Date(timestamp).getTime();
+    if (intervalMinutes === THIRTY_DAYS_MIN) {
+      const stepMs = THIRTY_DAYS_MIN * 60000;
+      return BASE_EPOCH_MS + Math.floor((ms - BASE_EPOCH_MS) / stepMs) * stepMs;
     }
-    return d.getTime();
+    const stepMs = intervalMinutes * 60000;
+    return Math.floor(ms / stepMs) * stepMs;
   }
 
   /**
@@ -1318,7 +1310,10 @@ const TelemetryCharts = (() => {
     renderAnalyzerCharts,
     renderCostCharts,
     renderTokenChart,
-    prepareModelSeries
+    prepareModelSeries,
+    getIntervalMinutes,
+    getBucketKey,
+    getTimeBuckets
   };
 
   if (typeof module !== 'undefined' && module.exports) {

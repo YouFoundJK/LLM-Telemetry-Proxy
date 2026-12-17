@@ -57,3 +57,11 @@ Access via **`http://localhost:9118/inspector`** or `/raw-logs`:
 - Dedicated reasoning trace tab for DeepSeek / o1 / thinking models.
 - Structured view of function / tool call arguments.
 - Filter by model, status code, or keyword search.
+
+---
+
+### 7. Control Panel & One-Click Database Compaction
+Located in the **Control Panel -> Database Maintenance** card:
+- **30-Day Retention + 30-Day Historical Rollups**: Keeps the most recent 30 days of calls untouched at per-call granularity and rolls up older data into 30-day summary buckets.
+- **Automatic Pre-Compression Backup (`.db.bak`)**: Clicking **Run Database Compression (`db_compress.py`)** creates and verifies a WAL-safe online backup (`data/llm_telemetry.db.bak`) before modifying any rows, retains it on disk, and displays its status and size in the card.
+- **Automatic Cache Sync**: Bumps `db_fingerprint` on compaction so connected browsers automatically clear stale IndexedDB entries and re-sync the compacted dataset.

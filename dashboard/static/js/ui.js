@@ -318,7 +318,7 @@ const UI = (() => {
               ${breakdown.map(b => `
                 <tr>
                   <td><span class="tag tag-other">${b.call_type || 'unclassified'}</span></td>
-                  <td class="num">${b.calls}</td>
+                  <td class="num">${formatNum(b.calls)}</td>
                   <td class="num">${b.logged || 0}</td>
                   <td class="num" style="color:${b.errors > 0 ? 'var(--red)' : 'inherit'}">${b.errors || 0}</td>
                 </tr>
@@ -412,9 +412,18 @@ const UI = (() => {
         errorCellHtml = '<span style="color:var(--text-dim); font-size:11px;">—</span>';
       }
 
+      const cnt = (c.calls_count !== undefined && c.calls_count !== null) ? c.calls_count : 1;
+      const rollupBadge = cnt > 1
+        ? ` <span class="tag tag-other" style="font-size:10px; padding:1px 5px;" title="30-day rollup bucket (${cnt.toLocaleString('en-US')} calls)">📦 ×${formatNum(cnt)}</span>`
+        : '';
+
+      const serverLoadText = (c.server_running !== null && c.server_running !== undefined)
+        ? (Number.isInteger(c.server_running) ? String(c.server_running) : Number(c.server_running).toFixed(1))
+        : '—';
+
       return `
       <tr>
-        <td>${formatShortDate(c.timestamp)}</td>
+        <td>${formatShortDate(c.timestamp)}${rollupBadge}</td>
         <td><span class="tag ${getModelClass(c.model)}">${c.model || 'System / Non-Inference'}</span></td>
         <td><span class="tag tag-other">${c.call_type || 'chat'}</span></td>
         <td class="num">${formatNum(c.input_tokens)}</td>
@@ -422,7 +431,7 @@ const UI = (() => {
         <td class="num">${formatMs(c.ttfb_ms)}</td>
         <td class="num">${formatMs(c.total_ms)}</td>
         <td class="num">${formatTps(c.tokens_per_s)}</td>
-        <td class="num">${c.server_running !== null ? c.server_running : '—'}</td>
+        <td class="num">${serverLoadText}</td>
         <td>
           <span class="tag ${statusTagClass}">
             ${statusText}
@@ -450,7 +459,7 @@ const UI = (() => {
       tbody.innerHTML = groups.map(g => `
         <tr>
           <td><span class="tag ${getModelClass(g.model)}">${g.model || 'System / Non-Inference'}</span></td>
-          <td class="num">${g.calls}</td>
+          <td class="num">${formatNum(g.calls)}</td>
           <td class="num">${formatNum(g.total_input)}</td>
           <td class="num">${formatNum(g.total_output)}</td>
           <td class="num">${formatMs(g.avg_ttfb)}</td>
@@ -532,7 +541,7 @@ const UI = (() => {
         return `
           <tr>
             <td><span class="tag ${getModelClass(m)}">${m}</span></td>
-            <td class="num">${b.calls}</td>
+            <td class="num">${formatNum(b.calls)}</td>
             <td class="num">${formatNum(b.input)}</td>
             <td class="num">${formatNum(b.output)}</td>
             <td class="num">${formatMs(avgTtfb)}</td>
@@ -589,7 +598,7 @@ const UI = (() => {
               return `
                 <tr>
                   <td><b>${formattedTime}</b></td>
-                  <td class="num">${g.calls}</td>
+                  <td class="num">${formatNum(g.calls)}</td>
                   <td class="num">${formatNum(g.total_input)}</td>
                   <td class="num">${formatNum(g.total_output)}</td>
                   <td class="num">${formatMs(g.avg_ttfb)}</td>
@@ -623,7 +632,7 @@ const UI = (() => {
             ${groups.map(g => `
               <tr>
                 <td><span class="tag tag-other">${g.call_type || 'unclassified'}</span></td>
-                <td class="num">${g.calls}</td>
+                <td class="num">${formatNum(g.calls)}</td>
                 <td class="num">${formatNum(g.total_input)}</td>
                 <td class="num">${formatNum(g.total_output)}</td>
                 <td class="num">${formatMs(g.avg_rtt)}</td>
@@ -655,7 +664,7 @@ const UI = (() => {
             ${groups.map(g => `
               <tr>
                 <td><span class="tag ${getModelClass(g.model)}">${g.model || 'unknown'}</span></td>
-                <td class="num">${g.calls}</td>
+                <td class="num">${formatNum(g.calls)}</td>
                 <td class="num">${formatNum(g.total_input)}</td>
                 <td class="num">${formatNum(g.total_output)}</td>
                 <td class="num">${formatMs(g.avg_ttfb)}</td>
@@ -820,8 +829,8 @@ const UI = (() => {
       if (duelTitle) duelTitle.textContent = `Model Performance Duel: ${modelA} vs ${modelB}`;
 
       const duelData = {
-        modelA: { name: modelA, calls: 0, inputTok: 0, outputTok: 0, ttfb: [], rtt: [], tpsOutput: 0, tpsTotalMs: 0, errors: 0 },
-        modelB: { name: modelB, calls: 0, inputTok: 0, outputTok: 0, ttfb: [], rtt: [], tpsOutput: 0, tpsTotalMs: 0, errors: 0 }
+        modelA: { name: modelA, calls: 0, inputTok: 0, outputTok: 0, ttfbSum: 0, ttfbCount: 0, rttSum: 0, rttCount: 0, tpsOutput: 0, tpsTotalMs: 0, errors: 0 },
+        modelB: { name: modelB, calls: 0, inputTok: 0, outputTok: 0, ttfbSum: 0, ttfbCount: 0, rttSum: 0, rttCount: 0, tpsOutput: 0, tpsTotalMs: 0, errors: 0 }
       };
 
       calls.forEach(c => {
@@ -835,8 +844,14 @@ const UI = (() => {
           grp.calls += cnt;
           grp.inputTok += (c.input_tokens || 0);
           grp.outputTok += (c.output_tokens || 0);
-          if (c.ttfb_ms !== null && c.ttfb_ms !== undefined) grp.ttfb.push(c.ttfb_ms);
-          if (c.total_ms !== null && c.total_ms !== undefined) grp.rtt.push(c.total_ms);
+          if (c.ttfb_ms !== null && c.ttfb_ms !== undefined) {
+            grp.ttfbSum += c.ttfb_ms * cnt;
+            grp.ttfbCount += cnt;
+          }
+          if (c.total_ms !== null && c.total_ms !== undefined) {
+            grp.rttSum += c.total_ms * cnt;
+            grp.rttCount += cnt;
+          }
           if ((c.output_tokens || 0) > 0 && (c.total_ms || 0) > 0) {
             grp.tpsOutput += (c.output_tokens || 0);
             grp.tpsTotalMs += (c.total_ms || 0) * cnt;
@@ -845,13 +860,12 @@ const UI = (() => {
         }
       });
 
-      const avg = arr => arr.length ? arr.reduce((a,b) => a+b, 0) / arr.length : 0;
       const calcPct = (part, total) => total ? (part / total * 100) : 100;
 
       const summaryA = {
         calls: duelData.modelA.calls,
-        avgTtfb: avg(duelData.modelA.ttfb),
-        avgRtt: avg(duelData.modelA.rtt),
+        avgTtfb: duelData.modelA.ttfbCount > 0 ? (duelData.modelA.ttfbSum / duelData.modelA.ttfbCount) : 0,
+        avgRtt: duelData.modelA.rttCount > 0 ? (duelData.modelA.rttSum / duelData.modelA.rttCount) : 0,
         avgTps: duelData.modelA.tpsTotalMs > 0 ? (duelData.modelA.tpsOutput / (duelData.modelA.tpsTotalMs / 1000)) : 0,
         successRate: 100 - calcPct(duelData.modelA.errors, duelData.modelA.calls),
         totalTokens: duelData.modelA.inputTok + duelData.modelA.outputTok
@@ -859,8 +873,8 @@ const UI = (() => {
 
       const summaryB = {
         calls: duelData.modelB.calls,
-        avgTtfb: avg(duelData.modelB.ttfb),
-        avgRtt: avg(duelData.modelB.rtt),
+        avgTtfb: duelData.modelB.ttfbCount > 0 ? (duelData.modelB.ttfbSum / duelData.modelB.ttfbCount) : 0,
+        avgRtt: duelData.modelB.rttCount > 0 ? (duelData.modelB.rttSum / duelData.modelB.rttCount) : 0,
         avgTps: duelData.modelB.tpsTotalMs > 0 ? (duelData.modelB.tpsOutput / (duelData.modelB.tpsTotalMs / 1000)) : 0,
         successRate: 100 - calcPct(duelData.modelB.errors, duelData.modelB.calls),
         totalTokens: duelData.modelB.inputTok + duelData.modelB.outputTok
@@ -1113,7 +1127,13 @@ const UI = (() => {
       }
     }
 
-    // Aggregate Hour of Day stats (local time)
+    // Aggregate Hour of Day stats (local time) using only raw uncompacted calls
+    // Rolled-up 30-day buckets carry synthetic 00:00:00Z timestamps and must not distort sub-daily patterns.
+    const rawCallsForSubDaily = calls.filter(c => {
+      const cnt = c.calls_count !== undefined && c.calls_count !== null ? c.calls_count : 1;
+      return cnt <= 1;
+    });
+
     const hourData = Array.from({ length: 24 }, (_, i) => ({
       hour: i,
       calls: 0,
@@ -1124,10 +1144,10 @@ const UI = (() => {
       ttfbCount: 0
     }));
 
-    calls.forEach(c => {
+    rawCallsForSubDaily.forEach(c => {
       const d = new Date(c.timestamp);
       const h = d.getHours(); // Local hour of day!
-      const cnt = c.calls_count !== undefined && c.calls_count !== null ? c.calls_count : 1;
+      const cnt = 1;
       
       hourData[h].calls += cnt;
       if (c.error || (c.status_code && (c.status_code < 200 || c.status_code >= 300))) {
@@ -1147,7 +1167,7 @@ const UI = (() => {
     const insightsEl = document.getElementById('performanceInsightsContainer');
     if (insightsEl) {
       const activeModelsSet = new Set();
-      calls.forEach(c => {
+      rawCallsForSubDaily.forEach(c => {
         if (c.model) activeModelsSet.add(c.model);
       });
       const activeModels = Array.from(activeModelsSet).sort();
@@ -1175,7 +1195,7 @@ const UI = (() => {
         return 'Evening';
       };
 
-      calls.forEach(c => {
+      rawCallsForSubDaily.forEach(c => {
         if (!c.model) return;
         const m = c.model;
         const stats = modelStats[m];
@@ -1184,7 +1204,7 @@ const UI = (() => {
         const d = new Date(c.timestamp);
         const hour = d.getHours();
         const day = d.getDay(); // 0 = Sunday, 1 = Monday, etc.
-        const cnt = c.calls_count !== undefined && c.calls_count !== null ? c.calls_count : 1;
+        const cnt = 1;
         const period = getPeriod(hour);
 
         // Period stats
@@ -1213,7 +1233,11 @@ const UI = (() => {
       });
 
       if (activeModels.length === 0) {
-        insightsEl.innerHTML = '<div style="color:var(--text-muted); padding:20px; text-align:center;">No telemetry data available for performance insights. Adjust your date filters.</div>';
+        if (calls.length > 0 && rawCallsForSubDaily.length === 0) {
+          insightsEl.innerHTML = '<div style="color:var(--text-muted); padding:20px; text-align:center;">Time-of-day and day-of-week matrices require raw uncompacted calls (recent 30-day window). Model Duel and Token Efficiency above reflect the full historical 30-day rollup data.</div>';
+        } else {
+          insightsEl.innerHTML = '<div style="color:var(--text-muted); padding:20px; text-align:center;">No telemetry data available for performance insights. Adjust your date filters.</div>';
+        }
       } else {
         const bestPeriodPerModel = {};
         const bestDayPerModel = {};
@@ -1259,9 +1283,9 @@ const UI = (() => {
         };
         const overallDays = Array.from({ length: 7 }, () => ({ rttSum: 0, rttCount: 0 }));
 
-        calls.forEach(c => {
+        rawCallsForSubDaily.forEach(c => {
           if (!c.total_ms) return;
-          const cnt = c.calls_count !== undefined && c.calls_count !== null ? c.calls_count : 1;
+          const cnt = 1;
           const d = new Date(c.timestamp);
           const hour = d.getHours();
           const day = d.getDay();

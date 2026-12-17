@@ -19,10 +19,24 @@ from typing import Optional, Dict, Any, Tuple, List, Union
 import aiohttp
 
 try:
-    from proxy.repo_paths import resolve_repo_root, REPO_ROOT
+    from proxy.repo_paths import (
+        resolve_repo_root,
+        REPO_ROOT,
+        ensure_optional_columns,
+        ensure_telemetry_meta,
+        find_model_mapping_path,
+        resolve_model_from_mapping,
+    )
     from proxy.env_secrets import redact_secrets
 except ImportError:
-    from repo_paths import resolve_repo_root, REPO_ROOT
+    from repo_paths import (
+        resolve_repo_root,
+        REPO_ROOT,
+        ensure_optional_columns,
+        ensure_telemetry_meta,
+        find_model_mapping_path,
+        resolve_model_from_mapping,
+    )
     from env_secrets import redact_secrets
 
 if str(REPO_ROOT) not in sys.path:
@@ -82,8 +96,7 @@ class RollingTokenBudget:
 
                 for row in rows:
                     ts_str, in_tok, out_tok, calls_cnt = row
-                    cnt = calls_cnt if calls_cnt else 1
-                    total_tok = ((in_tok or 0) + (out_tok or 0)) * cnt
+                    total_tok = (in_tok or 0) + (out_tok or 0)
                     if total_tok <= 0:
                         continue
                     try:
@@ -280,21 +293,7 @@ def get_db():
 
 def _ensure_optional_columns(conn, table: str):
     """Resiliently ensure columns exist for older database files."""
-    for col, col_type, default_val in [
-        ("call_type", "TEXT", "'chat'"),
-        ("calls_count", "INTEGER", "1"),
-        ("route_name", "TEXT", None),
-        ("upstream_url", "TEXT", None),
-        ("retries_attempted", "INTEGER", "0"),
-        ("absorbed_429", "INTEGER", "0"),
-    ]:
-        try:
-            sql = f"ALTER TABLE {table} ADD COLUMN {col} {col_type}"
-            if default_val is not None:
-                sql += f" DEFAULT {default_val}"
-            conn.execute(sql)
-        except sqlite3.OperationalError:
-            pass
+    ensure_optional_columns(conn, table)
 
 
 def init_db():
@@ -362,13 +361,7 @@ def init_db():
     conn.execute("CREATE INDEX IF NOT EXISTS idx_proxy_ts ON proxy_calls(timestamp)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_proxy_calls_ts_id ON proxy_calls(timestamp DESC, id DESC)")
 
-    conn.execute("CREATE TABLE IF NOT EXISTS _telemetry_meta (key TEXT PRIMARY KEY, value TEXT)")
-    cur = conn.execute("SELECT value FROM _telemetry_meta WHERE key = 'db_instance_id'")
-    if not cur.fetchone():
-        conn.execute("INSERT OR IGNORE INTO _telemetry_meta (key, value) VALUES ('db_instance_id', ?)", (uuid.uuid4().hex,))
-    cur = conn.execute("SELECT value FROM _telemetry_meta WHERE key = 'compaction_version'")
-    if not cur.fetchone():
-        conn.execute("INSERT OR IGNORE INTO _telemetry_meta (key, value) VALUES ('compaction_version', '1')")
+    ensure_telemetry_meta(conn)
 
     conn.commit()
     conn.close()
@@ -381,60 +374,24 @@ _model_mapping_mtime = 0
 
 def load_model_mapping():
     global _model_mapping_cache, _model_mapping_mtime
-    for p in [
-        REPO_ROOT / "data" / "model_mapping.json",
-        REPO_ROOT / "model_mapping.json",
-        REPO_ROOT / "data" / "model_mappings.json",
-    ]:
-        if p.exists():
-            try:
-                mtime = p.stat().st_mtime
-                if mtime != _model_mapping_mtime or not _model_mapping_cache:
-                    with open(p, "r", encoding="utf-8") as f:
-                        _model_mapping_cache = json.load(f)
-                    _model_mapping_mtime = mtime
-                return _model_mapping_cache
-            except Exception:
-                pass
+    p = find_model_mapping_path(REPO_ROOT)
+    if p and p.exists():
+        try:
+            mtime = p.stat().st_mtime
+            if mtime != _model_mapping_mtime or not _model_mapping_cache:
+                with open(p, "r", encoding="utf-8") as f:
+                    _model_mapping_cache = json.load(f)
+                _model_mapping_mtime = mtime
+            return _model_mapping_cache
+        except Exception:
+            pass
     return _model_mapping_cache
 
 
 def resolve_canonical_model(model_name: str, timestamp: str = None) -> str:
-    if not model_name:
-        return "Unknown"
-    mapping = load_model_mapping()
-    if not mapping:
-        return model_name
-    m_lower = str(model_name).lower().strip()
-    
-    target = mapping.get(m_lower)
-    if target is None:
-        for k, v in mapping.items():
-            if k.lower().strip() == m_lower:
-                target = v
-                break
-                
-    if target is None:
-        return model_name
-    if isinstance(target, str):
-        return target
-    if isinstance(target, dict):
-        sorted_dates = sorted(target.keys())
-        if not sorted_dates:
-            return model_name
-        if not timestamp:
-            return target[sorted_dates[-1]]
-        ts_date = str(timestamp)[:10]
-        matched_date = sorted_dates[0]
-        for d in sorted_dates:
-            if d <= ts_date:
-                matched_date = d
-            else:
-                break
-        return target[matched_date]
-    if isinstance(target, list):
-        return target[0] if target else model_name
-    return model_name
+    return resolve_model_from_mapping(
+        model_name, load_model_mapping(), timestamp=timestamp, default_empty="Unknown"
+    )
 
 
 def _insert_with_fallback(table, full_cols, full_vals, legacy_cols, legacy_vals):

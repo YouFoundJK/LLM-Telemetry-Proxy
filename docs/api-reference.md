@@ -74,6 +74,12 @@ Executes parameterized aggregations against the telemetry SQLite database.
 - `errors_only` *(boolean)*: `true` to filter only failed requests.
 - `limit` *(integer)*: Maximum records when returning raw call lists (default `1000`).
 
+#### `GET /api/query/bulk`
+High-throughput columnar sync endpoint (`columns` + `rows` matrix, optional gzip) used by the browser IndexedDB Data Lake. Reads rows and `db_fingerprint` inside a single `BEGIN DEFERRED` WAL snapshot and supports incremental delta sync via `since_id` (or `since_ts`, `from`, `to`, `model`, `call_type`, `errors_only`, `limit`).
+
+#### `GET /health` (or `/api/health`)
+Returns dashboard health and database maintenance metadata: `status`, `db_path`, `db_exists`, `db_size_mb`, `db_fingerprint`, `compaction_version`, `last_compaction_ts`, `db_backup_exists`, `db_backup_path`, `db_backup_size_mb`, and `dashboard_html`.
+
 ---
 
 ### Cost & Model Configuration
@@ -94,4 +100,4 @@ Triggers an automated background pull from the LiteLLM pricing dataset, updating
 | `POST` | `/api/proxy/restart` | Gracefully restarts the proxy process. |
 | `GET` | `/api/proxy/logs` | Reads recent stdout/stderr output lines from `data/proxy.log`. |
 | `POST` | `/api/proxy/clear-logs` | Clears `data/proxy.log`. |
-| `POST` | `/api/db/compress` | Triggers the database compression script `proxy/db_compress.py`. |
+| `POST` | `/api/db/compress` | Triggers 30-day rollup compaction (`proxy/db_compress.py`). Supports `?dry_run=1` and `keep_backup` (default `true`, retaining `llm_telemetry.db.bak`). |

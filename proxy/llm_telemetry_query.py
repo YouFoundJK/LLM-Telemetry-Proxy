@@ -31,22 +31,26 @@ def get_conn():
     return conn
 
 
-def since_clause(args):
-    """Build WHERE clause for time filtering."""
-    if not args.since:
-        return ""
-    unit_map = {"m": "minutes", "h": "hours", "d": "days"}
-    unit = args.since[-1]
-    if unit not in unit_map:
-        return ""
-    n = args.since[:-1]
-    return f"AND timestamp > datetime('now', '-{n} {unit_map[unit]}')"
+def build_filters(args):
+    """Build parameterized WHERE clause and bind parameters for time & model filtering."""
+    clauses = ["1=1"]
+    params = []
+    if args.since:
+        unit_map = {"m": "minutes", "h": "hours", "d": "days"}
+        unit = args.since[-1]
+        n_str = args.since[:-1]
+        if unit in unit_map and n_str.isdigit():
+            clauses.append("timestamp > datetime('now', ?)")
+            params.append(f"-{int(n_str)} {unit_map[unit]}")
+    if args.model:
+        clauses.append("model = ?")
+        params.append(args.model)
+    return " AND ".join(clauses), params
 
 
 def print_summary(args):
     conn = get_conn()
-    where = since_clause(args)
-    model_filter = f"AND model = '{args.model}'" if args.model else ""
+    where_sql, params = build_filters(args)
 
     rows = conn.execute(f"""
         SELECT
@@ -58,14 +62,14 @@ def print_summary(args):
             ROUND(MAX(total_ms), 0) as max_total,
             ROUND(SUM(tokens_per_s * COALESCE(calls_count, 1)) / NULLIF(SUM(CASE WHEN tokens_per_s IS NOT NULL THEN COALESCE(calls_count, 1) ELSE 0 END), 0), 1) as avg_tps,
             ROUND(SUM(server_running * COALESCE(calls_count, 1)) / NULLIF(SUM(CASE WHEN server_running IS NOT NULL THEN COALESCE(calls_count, 1) ELSE 0 END), 0), 1) as avg_load,
-            ROUND(SUM(input_tokens * COALESCE(calls_count, 1)) / NULLIF(SUM(CASE WHEN input_tokens IS NOT NULL THEN COALESCE(calls_count, 1) ELSE 0 END), 0), 0) as avg_input,
-            ROUND(SUM(output_tokens * COALESCE(calls_count, 1)) / NULLIF(SUM(CASE WHEN output_tokens IS NOT NULL THEN COALESCE(calls_count, 1) ELSE 0 END), 0), 0) as avg_output,
+            ROUND(SUM(input_tokens) / NULLIF(SUM(CASE WHEN input_tokens IS NOT NULL THEN COALESCE(calls_count, 1) ELSE 0 END), 0), 0) as avg_input,
+            ROUND(SUM(output_tokens) / NULLIF(SUM(CASE WHEN output_tokens IS NOT NULL THEN COALESCE(calls_count, 1) ELSE 0 END), 0), 0) as avg_output,
             SUM(CASE WHEN error IS NOT NULL THEN COALESCE(calls_count, 1) ELSE 0 END) as errors
         FROM api_calls
-        WHERE 1=1 {where} {model_filter}
+        WHERE {where_sql}
         GROUP BY model
         ORDER BY calls DESC
-    """).fetchall()
+    """, params).fetchall()
     conn.close()
 
     if not rows:
@@ -84,15 +88,14 @@ def print_summary(args):
 
 def print_recent(args):
     conn = get_conn()
-    limit = args.recent
-    model_filter = f"AND model = '{args.model}'" if args.model else ""
-    where = since_clause(args)
+    limit = max(1, int(args.recent))
+    where_sql, params = build_filters(args)
 
     rows = conn.execute(f"""
         SELECT * FROM api_calls
-        WHERE 1=1 {where} {model_filter}
-        ORDER BY id DESC LIMIT {limit}
-    """).fetchall()
+        WHERE {where_sql}
+        ORDER BY timestamp DESC, id DESC LIMIT ?
+    """, params + [limit]).fetchall()
     conn.close()
 
     if not rows:
@@ -109,14 +112,15 @@ def print_recent(args):
         out_tok = f"{r['output_tokens']}tok" if r['output_tokens'] else "—"
         err = f" ❌ {r['error']}" if r['error'] else ""
         status = f" [{r['status_code']}]" if r['status_code'] and r['status_code'] != 200 else ""
-        print(f"{t} {model:<25} TTFB={ttfb:<8} RTT={total:<9} {tps:<10} {load:<8} out={out_tok}{status}{err}")
+        cnt = r['calls_count'] if 'calls_count' in r.keys() and r['calls_count'] else 1
+        rollup_tag = f" [x{cnt} rollup]" if cnt > 1 else ""
+        print(f"{t} {model:<25} TTFB={ttfb:<8} RTT={total:<9} {tps:<10} {load:<8} out={out_tok}{status}{rollup_tag}{err}")
 
 
 def print_correlation(args):
     """Show how RTT correlates with server load — the key insight."""
     conn = get_conn()
-    where = since_clause(args)
-    model_filter = f"AND model = '{args.model}'" if args.model else ""
+    where_sql, params = build_filters(args)
 
     rows = conn.execute(f"""
         SELECT
@@ -129,16 +133,16 @@ def print_correlation(args):
                 ELSE '10+'
             END as load_bucket,
             SUM(COALESCE(calls_count, 1)) as calls,
-            ROUND(SUM(total_ms) / SUM(COALESCE(calls_count, 1)), 0) as avg_rtt,
+            ROUND(SUM(total_ms * COALESCE(calls_count, 1)) / NULLIF(SUM(CASE WHEN total_ms IS NOT NULL THEN COALESCE(calls_count, 1) ELSE 0 END), 0), 0) as avg_rtt,
             ROUND(MAX(total_ms), 0) as max_rtt,
-            ROUND(SUM(ttfb_ms) / SUM(COALESCE(calls_count, 1)), 0) as avg_ttfb,
-            ROUND(SUM(tokens_per_s * COALESCE(calls_count, 1)) / SUM(COALESCE(calls_count, 1)), 1) as avg_tps,
-            ROUND(SUM(server_tok_s * COALESCE(calls_count, 1)) / SUM(COALESCE(calls_count, 1)), 0) as avg_srv_tps
+            ROUND(SUM(ttfb_ms * COALESCE(calls_count, 1)) / NULLIF(SUM(CASE WHEN ttfb_ms IS NOT NULL THEN COALESCE(calls_count, 1) ELSE 0 END), 0), 0) as avg_ttfb,
+            ROUND(SUM(tokens_per_s * COALESCE(calls_count, 1)) / NULLIF(SUM(CASE WHEN tokens_per_s IS NOT NULL THEN COALESCE(calls_count, 1) ELSE 0 END), 0), 1) as avg_tps,
+            ROUND(SUM(server_tok_s * COALESCE(calls_count, 1)) / NULLIF(SUM(CASE WHEN server_tok_s IS NOT NULL THEN COALESCE(calls_count, 1) ELSE 0 END), 0), 0) as avg_srv_tps
         FROM api_calls
-        WHERE server_running IS NOT NULL {where} {model_filter}
+        WHERE server_running IS NOT NULL AND {where_sql}
         GROUP BY load_bucket
         ORDER BY MIN(server_running)
-    """).fetchall()
+    """, params).fetchall()
     conn.close()
 
     if not rows:
@@ -158,15 +162,14 @@ def print_correlation(args):
 
 def print_raw(args):
     conn = get_conn()
-    where = since_clause(args)
-    model_filter = f"AND model = '{args.model}'" if args.model else ""
-    limit = args.recent if args.recent else 50
+    where_sql, params = build_filters(args)
+    limit = max(1, int(args.recent)) if args.recent else 50
 
     rows = conn.execute(f"""
         SELECT * FROM api_calls
-        WHERE 1=1 {where} {model_filter}
-        ORDER BY id DESC LIMIT {limit}
-    """).fetchall()
+        WHERE {where_sql}
+        ORDER BY timestamp DESC, id DESC LIMIT ?
+    """, params + [limit]).fetchall()
     conn.close()
 
     print(json.dumps([dict(r) for r in rows], indent=2))

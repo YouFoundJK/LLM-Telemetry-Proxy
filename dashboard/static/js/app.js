@@ -768,113 +768,21 @@ const App = (() => {
     }
   }
 
-  /**
-   * Normalizes model costs config into a lookup structure with pre-sorted, epoch-parsed tiers.
-   */
   function normalizeModelCostsConfig(rawCosts) {
-    if (!rawCosts || typeof rawCosts !== 'object') return {};
-    const normalized = {};
-    for (const [k, val] of Object.entries(rawCosts)) {
-      if (Array.isArray(val)) {
-        const tiers = val.map(entry => {
-          const dateStr = entry.effective_date || entry.last_updated || '1970-01-01';
-          const fullIso = dateStr.includes('T') ? dateStr : `${dateStr}T00:00:00Z`;
-          let epoch = new Date(fullIso).getTime();
-          if (isNaN(epoch)) epoch = 0;
-          return {
-            epoch,
-            effective_date: dateStr,
-            input_cost_per_million: Number(entry.input_cost_per_million) || 0,
-            output_cost_per_million: Number(entry.output_cost_per_million) || 0,
-            provider_source: entry.provider_source || 'Unknown',
-            last_updated: entry.last_updated || dateStr
-          };
-        }).sort((a, b) => a.epoch - b.epoch);
-        normalized[k] = tiers;
-      } else if (val && typeof val === 'object') {
-        // Legacy single-tier object support
-        const dateStr = val.effective_date || val.last_updated || '1970-01-01';
-        const fullIso = dateStr.includes('T') ? dateStr : `${dateStr}T00:00:00Z`;
-        let epoch = new Date(fullIso).getTime();
-        if (isNaN(epoch)) epoch = 0;
-        normalized[k] = [{
-          epoch,
-          effective_date: dateStr,
-          input_cost_per_million: Number(val.input_cost_per_million) || 0,
-          output_cost_per_million: Number(val.output_cost_per_million) || 0,
-          provider_source: val.provider_source || 'Unknown',
-          last_updated: val.last_updated || dateStr
-        }];
-      }
-    }
-    return normalized;
+    return TelemetryCosts.normalizeModelCostsConfig(rawCosts);
   }
 
-  /**
-   * Resolves the active model cost tier for a given model and call timestamp based on intervals.
-   */
   function getModelCostForCall(normalizedCosts, rawModel, callTimestamp) {
-    if (!normalizedCosts || !rawModel) return null;
-    const modelKey = String(rawModel).trim().toLowerCase();
-    const costKeys = Object.keys(normalizedCosts);
-    if (!costKeys.length) return null;
+    return TelemetryCosts.getModelCostForCall(normalizedCosts, rawModel, callTimestamp);
+  }
 
-    let matchedKey = null;
-    // 1. Exact match
-    for (const k of costKeys) {
-      if (modelKey === k.toLowerCase()) {
-        matchedKey = k;
-        break;
-      }
-    }
-    // 2. Longest substring match
-    if (!matchedKey) {
-      const sortedKeys = [...costKeys].sort((a, b) => b.length - a.length);
-      for (const k of sortedKeys) {
-        if (modelKey.includes(k.toLowerCase())) {
-          matchedKey = k;
-          break;
-        }
-      }
-    }
-    // 3. Reverse substring match
-    if (!matchedKey) {
-      for (const k of costKeys) {
-        if (k.toLowerCase().includes(modelKey)) {
-          matchedKey = k;
-          break;
-        }
-      }
-    }
-
-    if (!matchedKey) return null;
-    const tiers = normalizedCosts[matchedKey];
-    if (!tiers || !tiers.length) return null;
-
-    // Parse call timestamp
-    let callEpoch = NaN;
-    if (callTimestamp) {
-      callEpoch = new Date(callTimestamp).getTime();
-    }
-
-    // If timestamp is invalid or missing, default to latest tier
-    if (isNaN(callEpoch)) {
-      return tiers[tiers.length - 1];
-    }
-
-    // If call happened before earliest tier, clamp to earliest tier
-    if (callEpoch < tiers[0].epoch) {
-      return tiers[0];
-    }
-
-    // Find the latest tier where tier.epoch <= callEpoch
-    for (let i = tiers.length - 1; i >= 0; i--) {
-      if (callEpoch >= tiers[i].epoch) {
-        return tiers[i];
-      }
-    }
-
-    return tiers[0];
+  function enrichCallsWithCosts(calls) {
+    if (!calls || !State.modelCosts) return;
+    State.normalizedModelCosts = TelemetryCosts.enrichCallsWithCosts(
+      calls,
+      State.modelCosts,
+      State.normalizedModelCosts
+    );
   }
 
   /**
@@ -887,34 +795,6 @@ const App = (() => {
     } catch (e) {
       console.error('Failed to load model costs config', e);
     }
-  }
-
-  function enrichCallsWithCosts(calls) {
-    if (!calls || !State.modelCosts) return;
-    if (!State.normalizedModelCosts) {
-      State.normalizedModelCosts = normalizeModelCostsConfig(State.modelCosts);
-    }
-
-    calls.forEach(c => {
-      const costConfig = getModelCostForCall(State.normalizedModelCosts, c.model, c.timestamp);
-      const callsCount = (c.calls_count !== undefined && c.calls_count !== null) ? c.calls_count : 1;
-
-      if (costConfig) {
-        c.input_cost = ((c.input_tokens || 0) / 1e6) * (costConfig.input_cost_per_million || 0) * callsCount;
-        c.output_cost = ((c.output_tokens || 0) / 1e6) * (costConfig.output_cost_per_million || 0) * callsCount;
-        c.total_cost = c.input_cost + c.output_cost;
-        c.provider_source = costConfig.provider_source || 'Unknown';
-        c.last_updated = costConfig.effective_date || costConfig.last_updated || '';
-        c.effective_date = costConfig.effective_date || costConfig.last_updated || '';
-      } else {
-        c.input_cost = 0;
-        c.output_cost = 0;
-        c.total_cost = 0;
-        c.provider_source = 'Unknown';
-        c.last_updated = '';
-        c.effective_date = '';
-      }
-    });
   }
 
   function resolveCanonicalModel(modelName, timestamp, mapping) {
@@ -970,6 +850,7 @@ const App = (() => {
         if (bundle.health) {
           State.healthData = bundle.health;
           if (UI.renderHealth) UI.renderHealth(bundle.health);
+          updateDbMaintenanceCard(bundle.health);
           await syncDbFingerprint(bundle.health.db_fingerprint);
         }
         if (bundle.proxy_status) {
@@ -1316,6 +1197,9 @@ const App = (() => {
         if (watermarks.maxId > 0) {
           try {
             const tailData = await TelemetryAPI.queryBulk({ since_id: watermarks.maxId, limit: 50000 }, { signal });
+            if (await resetCacheOnFingerprintMismatch(tailData.db_fingerprint)) {
+              return await fetchTelemetryDelta(fromVal, toVal, isBackground, true);
+            }
             if (tailData.calls && tailData.calls.length > 0) {
               await TelemetryStore.putBatch(tailData.calls);
             }
@@ -1332,6 +1216,7 @@ const App = (() => {
               State.allAvailableTypes = tailData.available_types;
             }
           } catch (e) {
+            if (e.name === 'AbortError') throw e;
             console.warn('[TelemetryStore] Delta tail sync deferred:', e);
           }
         }
@@ -1345,6 +1230,9 @@ const App = (() => {
           };
           try {
             const histData = await TelemetryAPI.queryBulk(histFilters, { signal });
+            if (await resetCacheOnFingerprintMismatch(histData.db_fingerprint)) {
+              return await fetchTelemetryDelta(fromVal, toVal, isBackground, true);
+            }
             if (histData.calls && histData.calls.length > 0) {
               await TelemetryStore.putBatch(histData.calls);
             }
@@ -1352,6 +1240,7 @@ const App = (() => {
               await TelemetryStore.setMeta('db_fingerprint', histData.db_fingerprint);
             }
           } catch (e) {
+            if (e.name === 'AbortError') throw e;
             console.warn('[TelemetryStore] Historical gap sync deferred:', e);
           }
         }
@@ -1433,6 +1322,10 @@ const App = (() => {
 
       if (watermarks.maxId > 0) {
         const tailData = await TelemetryAPI.queryBulk({ since_id: watermarks.maxId, limit: 50000 }, { isBackground: true });
+        if (await resetCacheOnFingerprintMismatch(tailData.db_fingerprint)) {
+          await refresh(true);
+          return;
+        }
         if (tailData.db_fingerprint) {
           await TelemetryStore.setMeta('db_fingerprint', tailData.db_fingerprint);
         }
@@ -1544,6 +1437,26 @@ const App = (() => {
     }
   }
 
+  function updateDbMaintenanceCard(data) {
+    if (!data) return;
+    const dbPathEl = document.getElementById('proxyDbPathVal');
+    const dbSizeEl = document.getElementById('proxyDbSizeVal');
+    const dbBackupEl = document.getElementById('proxyDbBackupVal');
+    const dbCompEl = document.getElementById('proxyDbCompactionVal');
+    if (dbPathEl && data.db_path) dbPathEl.textContent = data.db_path;
+    if (dbSizeEl && data.db_size_mb !== undefined) {
+      dbSizeEl.textContent = data.db_exists ? `${data.db_size_mb} MB` : 'Not Found';
+    }
+    if (dbBackupEl) {
+      dbBackupEl.textContent = data.db_backup_exists
+        ? `${data.db_backup_size_mb} MB (Saved)`
+        : 'Auto-created on compress';
+    }
+    if (dbCompEl) {
+      dbCompEl.textContent = data.last_compaction_ts ? UI.formatShortDate(data.last_compaction_ts) : 'Never';
+    }
+  }
+
   /**
    * Database details and status
    */
@@ -1557,13 +1470,7 @@ const App = (() => {
       const data = await TelemetryAPI.getHealth();
       State.healthData = data;
       if (UI.renderHealth) UI.renderHealth(data);
-      
-      const dbPathEl = document.getElementById('proxyDbPathVal');
-      const dbSizeEl = document.getElementById('proxyDbSizeVal');
-      if (dbPathEl && data.db_path) dbPathEl.textContent = data.db_path;
-      if (dbSizeEl && data.db_size_mb !== undefined) {
-        dbSizeEl.textContent = data.db_exists ? `${data.db_size_mb} MB` : 'Not Found';
-      }
+      updateDbMaintenanceCard(data);
 
       await syncDbFingerprint(data.db_fingerprint);
     } catch (e) {
@@ -1575,17 +1482,27 @@ const App = (() => {
     }
   }
 
+  async function resetCacheOnFingerprintMismatch(serverFp) {
+    if (!serverFp || typeof TelemetryStore === 'undefined') return false;
+    const storedFp = await TelemetryStore.getMeta('db_fingerprint');
+    if (storedFp && storedFp !== serverFp) {
+      console.log('[TelemetryStore] Server database fingerprint changed. Invalidating stale browser cache.');
+      await TelemetryStore.clearAll();
+      await TelemetryStore.setMeta('db_fingerprint', serverFp);
+      return true;
+    }
+    if (!storedFp) {
+      await TelemetryStore.setMeta('db_fingerprint', serverFp);
+    }
+    return false;
+  }
+
   async function syncDbFingerprint(serverFp) {
     if (!serverFp || typeof TelemetryStore === 'undefined') return;
     try {
-      const storedFp = await TelemetryStore.getMeta('db_fingerprint');
-      if (storedFp && storedFp !== serverFp) {
-        console.log('[TelemetryStore] Server database fingerprint changed. Invalidating stale browser cache.');
-        await TelemetryStore.clearAll();
-        await TelemetryStore.setMeta('db_fingerprint', serverFp);
+      const reset = await resetCacheOnFingerprintMismatch(serverFp);
+      if (reset) {
         await refresh(true);
-      } else if (!storedFp) {
-        await TelemetryStore.setMeta('db_fingerprint', serverFp);
       }
       updateCacheStatsUI();
     } catch (e) {
@@ -1827,12 +1744,7 @@ const App = (() => {
       if (bundle && bundle.health) {
         State.healthData = bundle.health;
         if (UI.renderHealth) UI.renderHealth(bundle.health);
-        const dbPathEl = document.getElementById('proxyDbPathVal');
-        const dbSizeEl = document.getElementById('proxyDbSizeVal');
-        if (dbPathEl && bundle.health.db_path) dbPathEl.textContent = bundle.health.db_path;
-        if (dbSizeEl && bundle.health.db_size_mb !== undefined) {
-          dbSizeEl.textContent = bundle.health.db_exists ? `${bundle.health.db_size_mb} MB` : 'Not Found';
-        }
+        updateDbMaintenanceCard(bundle.health);
         await syncDbFingerprint(bundle.health.db_fingerprint);
       }
 
@@ -3323,15 +3235,19 @@ const App = (() => {
     const runDbCompressBtn = document.getElementById('runDbCompressBtn');
     if (runDbCompressBtn) {
       runDbCompressBtn.addEventListener('click', async () => {
-        if (!confirm('Run database compression? This aggregates historical data older than 14 days and creates an automatic backup (.db.bak).')) return;
+        if (!confirm('Run database compression? A verified WAL-safe backup (llm_telemetry.db.bak) will be created and saved on disk before compressing. Recent 30 days remain untouched; older calls are rolled up into 30-day summary buckets.')) return;
         runDbCompressBtn.disabled = true;
-        runDbCompressBtn.textContent = '⏳ Compressing Database...';
-        UI.showProxyAlert('Running database compression in background...', 'info', 0);
+        runDbCompressBtn.textContent = '⏳ Backing up & Compressing...';
+        UI.showProxyAlert('Creating verified backup and running database compression...', 'info', 0);
+        const prevFp = State.healthData ? State.healthData.db_fingerprint : null;
+        let didMutate = false;
         try {
-          const res = await TelemetryAPI.runDbCompress();
+          const res = await TelemetryAPI.runDbCompress({ keep_backup: true });
           if (res.success) {
+            const outText = res.output || '';
+            didMutate = !outText.includes('No uncompacted historical data');
             UI.showProxyAlert('Database compression completed successfully!', 'success', 6000);
-            alert(`Database Compression Result:\n\n${res.output}`);
+            alert(`Database Compression Result:\n\n${outText}`);
           } else {
             UI.showProxyAlert(`Database compression finished with warnings/errors.`, 'error', 8000);
             alert(`Database Compression Output:\n\n${res.output || res.error}`);
@@ -3342,7 +3258,14 @@ const App = (() => {
           runDbCompressBtn.disabled = false;
           runDbCompressBtn.textContent = '⚡ Run Database Compression (db_compress.py)';
           await loadHealth();
-          await refresh();
+          const newFp = State.healthData ? State.healthData.db_fingerprint : null;
+          const fpChanged = Boolean(prevFp && newFp && prevFp !== newFp);
+          if (didMutate || fpChanged) {
+            if (typeof TelemetryStore !== 'undefined') {
+              try { await TelemetryStore.clearAll(); } catch (e) {}
+            }
+            await refresh(true);
+          }
         }
       });
     }

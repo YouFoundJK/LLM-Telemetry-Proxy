@@ -255,12 +255,12 @@ def query_db_recent_window(db_path: Path, start_iso: str) -> Dict[str, Any]:
         cur = conn.cursor()
         cur.execute("""
             SELECT
-                COUNT(*) as calls,
+                COALESCE(SUM(COALESCE(calls_count, 1)), 0) as calls,
                 COALESCE(SUM(input_tokens), 0) as in_tok,
                 COALESCE(SUM(output_tokens), 0) as out_tok,
-                COALESCE(AVG(ttfb_ms), 0.0) as avg_ttfb,
-                COALESCE(AVG(total_ms), 0.0) as avg_rtt,
-                COALESCE(SUM(CASE WHEN status_code >= 400 OR error IS NOT NULL THEN 1 ELSE 0 END), 0) as errs
+                COALESCE(SUM(ttfb_ms * COALESCE(calls_count, 1)) / NULLIF(SUM(CASE WHEN ttfb_ms IS NOT NULL THEN COALESCE(calls_count, 1) ELSE 0 END), 0), 0.0) as avg_ttfb,
+                COALESCE(SUM(total_ms * COALESCE(calls_count, 1)) / NULLIF(SUM(CASE WHEN total_ms IS NOT NULL THEN COALESCE(calls_count, 1) ELSE 0 END), 0), 0.0) as avg_rtt,
+                COALESCE(SUM(CASE WHEN status_code >= 400 OR error IS NOT NULL THEN COALESCE(calls_count, 1) ELSE 0 END), 0) as errs
             FROM api_calls
             WHERE timestamp >= ?
         """, (start_iso,))

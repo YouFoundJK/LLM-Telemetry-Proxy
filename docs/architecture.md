@@ -89,7 +89,11 @@ Stores completed inference requests and metric breakdowns:
 | `status_code` | `INTEGER` | HTTP response code returned by upstream. |
 | `error` | `TEXT` | Error message or failure type (if failed). |
 | `call_type` | `TEXT` | Classified type: `chat`, `embedding`, `rerank`, `props`, `other`. |
-| `calls_count` | `INTEGER` | Multiplier used for historical 2-week rolled-up aggregation (default `1`). |
+| `calls_count` | `INTEGER` | Multiplier used for historical 30-day rolled-up aggregation (default `1`). |
+| `route_name` | `TEXT` | Matched route name from `data/model_routes.json`. |
+| `upstream_url` | `TEXT` | Target upstream URL used for the request. |
+| `retries_attempted` | `INTEGER` | Number of transient/429 retries attempted (summed in rollups). |
+| `absorbed_429` | `INTEGER` | Number of upstream 429 responses absorbed by proxy retries (summed in rollups). |
 
 ### `proxy_calls` Table
 Tracks every single request hitting the gateway—including early timeouts, connection rejections, non-inference calls, and token budget blocks:
@@ -101,13 +105,17 @@ Tracks every single request hitting the gateway—including early timeouts, conn
 | `endpoint` | `TEXT` | Target path. |
 | `method` | `TEXT` | HTTP Verb (`GET`, `POST`, `OPTIONS`). |
 | `call_type` | `TEXT` | Call classification. |
-| `model` | `TEXT` | Model name if provided. |
+| `model` | `TEXT` | Model name if provided (`NULL` for model-less endpoints). |
 | `status_code` | `INTEGER` | HTTP status code. |
 | `error` | `TEXT` | Error reason if failed. |
 | `logged` | `INTEGER` | `1` if also logged to `api_calls`, `0` if skipped/failed before logging. |
 | `ttfb_ms` | `REAL` | Time to first byte. |
 | `total_ms` | `REAL` | Total RTT. |
 | `calls_count` | `INTEGER` | Aggregation multiplier for compressed buckets. |
+| `route_name` | `TEXT` | Matched route name from `data/model_routes.json`. |
+| `upstream_url` | `TEXT` | Target upstream URL used for the request. |
+| `retries_attempted` | `INTEGER` | Number of transient/429 retries attempted (summed in rollups). |
+| `absorbed_429` | `INTEGER` | Number of upstream 429 responses absorbed by proxy retries (summed in rollups). |
 
 ---
 
@@ -115,18 +123,20 @@ Tracks every single request hitting the gateway—including early timeouts, conn
 
 To prevent database bloat over months of continuous production logging:
 
-1. **Closed-Bucket Rollups**: Records older than 14 days are grouped into fixed 2-week fortnights aligned to `2026-01-05T00:00:00Z`.
+1. **30-Day Retention + 30-Day Rollups**: The most recent 30 days remain untouched as raw per-call rows. Records older than 30 days are grouped into fixed 30-day buckets aligned to `2026-01-01T00:00:00Z` (with incremental dirty-bucket skipping so already-compacted buckets are not rewritten).
 2. **Lossless Dimension Preservation**: Aggregations maintain exact grouping across:
    - `model` (canonicalized)
    - `endpoint`
    - `call_type`
    - `status_code`
-   - `error`
+   - `error` (idempotently normalized to collapse per-request IDs/timestamps)
+   - `route_name` (and preserves `upstream_url`, `server_model`, `retries_attempted`, `absorbed_429`)
 3. **Multiplied Metric Mathematics**:
-   - `input_tokens` and `output_tokens` are summed.
-   - `ttfb_ms`, `total_ms`, `tokens_per_s`, and `server_running` are weighted by `calls_count`.
+   - `input_tokens`, `output_tokens`, `retries_attempted`, and `absorbed_429` are summed.
+   - `ttfb_ms`, `total_ms`, `tokens_per_s`, `server_running`, and `server_tok_s` are weighted by `calls_count`.
    - `calls_count` is incremented to represent the aggregated batch size.
-4. **Zero-Downtime Vacuum**: The compressor runs inside an ACID SQLite transaction with automatic `.db.bak` creation, rollback protection, and `VACUUM` space reclamation.
+4. **WAL-Safe Online Backup & Vacuum**: The compressor acquires an exclusive lock, creates a verified WAL-safe online `.db.bak` via `sqlite3.Connection.backup()`, swaps dirty buckets inside an invariant-checked `BEGIN IMMEDIATE` transaction, and reclaims space with `VACUUM` + `PRAGMA wal_checkpoint(TRUNCATE)`.
+5. **Snapshot-Consistent Sync & Shared Cost Engine**: `GET /api/query/bulk` reads rows and `_telemetry_meta` (`db_fingerprint`) inside a single `BEGIN DEFERRED` WAL snapshot so browser IndexedDB caches invalidate cleanly on compaction, while `dashboard/static/js/costs.js` computes date-tiered USD costs directly from row token totals (`input_tokens`, `output_tokens`).
 
 ---
 

@@ -26,56 +26,21 @@ import asyncio
 import aiohttp
 from aiohttp import web
 
-def resolve_repo_root(start_file: Optional[Path] = None) -> Path:
-    """Accurately locate the repository root under Python and Nuitka standalone binary execution."""
-    # 1. Environment variable override from dashboard.sh / start.sh
-    for env_key in ("LLM_PROXY_REPO_ROOT", "REPO_ROOT"):
-        val = os.environ.get(env_key)
-        if val and Path(val).is_dir():
-            return Path(val).resolve()
+_repo_guess = Path(__file__).resolve().parent.parent
+if str(_repo_guess) not in sys.path:
+    sys.path.insert(0, str(_repo_guess))
+if str(_repo_guess / "proxy") not in sys.path:
+    sys.path.insert(0, str(_repo_guess / "proxy"))
 
-    # 2. Check parents of start_file for repository indicators
-    start = (start_file or Path(__file__)).resolve()
-    for p in [start.parent] + list(start.parents):
-        if (p / "proxy" / "llm_telemetry_proxy.py").is_file():
-            return p
-        if (p / "proxy").is_dir() and ((p / "dashboard").is_dir() or (p / "data").is_dir()):
-            return p
-
-    # 3. Check current working directory
-    try:
-        cwd = Path.cwd().resolve()
-        for p in [cwd] + list(cwd.parents):
-            if (p / "proxy" / "llm_telemetry_proxy.py").is_file():
-                return p
-            if (p / "proxy").is_dir() and ((p / "dashboard").is_dir() or (p / "data").is_dir()):
-                return p
-    except Exception:
-        pass
-
-    # 4. Fallback for Nuitka standalone directories (dist/<name>.dist/<name>.bin)
-    p = start.parent
-    if p.name.endswith(".dist"):
-        return p.parent.parent
-    if p.name == "dist":
-        return p.parent
-    return p.parent
-
-
-REPO_ROOT = resolve_repo_root(Path(__file__))
+from proxy.repo_paths import (
+    resolve_repo_root,
+    REPO_ROOT,
+    setup_native_modules_path,
+    load_model_mapping_file,
+    resolve_model_from_mapping,
+)
 DASHBOARD_DIR = REPO_ROOT / "dashboard"
-
-try:
-    from proxy.repo_paths import setup_native_modules_path
-    setup_native_modules_path()
-except Exception:
-    pass
-
-# Ensure proxy module can be imported
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-if str(REPO_ROOT / "proxy") not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT / "proxy"))
+setup_native_modules_path()
 
 try:
     from proxy.model_router import ModelRouter, mask_api_key, _looks_masked
@@ -238,49 +203,16 @@ def load_model_mapping() -> dict:
     if mapping_path.exists():
         try:
             with open(mapping_path, "r", encoding="utf-8") as f:
-                return json.load(f)
+                data = json.load(f)
+                return data if isinstance(data, dict) else {}
         except Exception as e:
             print(f"[server] Error loading model_mapping.json from {mapping_path}: {e}", file=sys.stderr)
-    return {}
+            return {}
+    return load_model_mapping_file(REPO_ROOT)
+
 
 def get_resolved_model(model_name: str, mapping: dict, timestamp: str = None) -> str:
-    if not model_name or not mapping:
-        return model_name
-    m_lower = str(model_name).lower().strip()
-    
-    target = mapping.get(m_lower)
-    if target is None:
-        for k, v in mapping.items():
-            if k.lower().strip() == m_lower:
-                target = v
-                break
-                
-    if target is None:
-        return model_name
-        
-    if isinstance(target, str):
-        return target
-        
-    if isinstance(target, dict):
-        sorted_dates = sorted(target.keys())
-        if not sorted_dates:
-            return model_name
-        if not timestamp:
-            return target[sorted_dates[-1]]
-            
-        ts_date = str(timestamp)[:10]
-        matched_date = sorted_dates[0]
-        for d in sorted_dates:
-            if d <= ts_date:
-                matched_date = d
-            else:
-                break
-        return target[matched_date]
-        
-    if isinstance(target, list):
-        return target[0] if target else model_name
-        
-    return model_name
+    return resolve_model_from_mapping(model_name, mapping, timestamp=timestamp, default_empty=None)
 
 # ── DB Path Auto-Detection ───────────────────────────────────────────────────
 def get_db_path() -> Path:
@@ -322,6 +254,43 @@ _metadata_cache = {
     "last_fetched": 0.0
 }
 
+def get_compaction_meta() -> Dict[str, Optional[str]]:
+    db_path = get_db_path()
+    meta: Dict[str, Optional[str]] = {"compaction_version": "1", "last_compaction_ts": None}
+    if not db_path.exists():
+        return meta
+    try:
+        conn = get_db()
+        try:
+            rows = conn.execute(
+                "SELECT key, value FROM _telemetry_meta WHERE key IN ('compaction_version', 'last_compaction_ts')"
+            ).fetchall()
+            for r in rows:
+                meta[r[0]] = r[1]
+        except Exception:
+            pass
+        finally:
+            conn.close()
+    except Exception:
+        pass
+    return meta
+
+
+def _read_fingerprint_from_conn(conn: sqlite3.Connection) -> Optional[str]:
+    try:
+        rows = conn.execute(
+            "SELECT key, value FROM _telemetry_meta WHERE key IN ('db_instance_id', 'compaction_version')"
+        ).fetchall()
+        meta = {r[0]: r[1] for r in rows}
+        inst_id = meta.get("db_instance_id")
+        comp_ver = meta.get("compaction_version") or "1"
+        if inst_id:
+            return f"{inst_id}_v{comp_ver}"
+    except Exception:
+        pass
+    return None
+
+
 def get_db_fingerprint() -> str:
     db_path = get_db_path()
     if not db_path.exists():
@@ -329,18 +298,9 @@ def get_db_fingerprint() -> str:
     try:
         conn = get_db()
         try:
-            cur = conn.execute("SELECT value FROM _telemetry_meta WHERE key = 'db_instance_id'")
-            row = cur.fetchone()
-            inst_id = row[0] if row else None
-            
-            cur2 = conn.execute("SELECT value FROM _telemetry_meta WHERE key = 'compaction_version'")
-            row2 = cur2.fetchone()
-            comp_ver = row2[0] if row2 else "1"
-            
-            if inst_id:
-                return f"{inst_id}_v{comp_ver}"
-        except Exception:
-            pass
+            fp = _read_fingerprint_from_conn(conn)
+            if fp:
+                return fp
         finally:
             conn.close()
     except Exception:
@@ -598,7 +558,7 @@ async def handle_query(request: web.Request) -> web.Response:
 
         elif group_by == "hour":
             rows = conn.execute(f"""
-                SELECT strftime('%Y-%m-%dT%H:00:00', timestamp) as hour,
+                SELECT strftime('%Y-%m-%dT%H:00:00Z', timestamp) as hour,
                        SUM(COALESCE(calls_count, 1)) as calls,
                        SUM(input_tokens) as total_input,
                        SUM(output_tokens) as total_output,
@@ -642,7 +602,7 @@ async def handle_query(request: web.Request) -> web.Response:
         else:
             rows = conn.execute(f"""
                 SELECT * FROM api_calls WHERE {where_clause}
-                ORDER BY id DESC LIMIT ?
+                ORDER BY timestamp DESC, id DESC LIMIT ?
             """, params + [limit]).fetchall()
             
             http_err_map = {
@@ -868,7 +828,10 @@ async def handle_query_bulk(request: web.Request) -> web.Response:
             ORDER BY timestamp ASC, id ASC
             LIMIT ?
         """
+        # Ensure bulk rows and db_fingerprint are read from the exact same WAL snapshot
+        conn.execute("BEGIN DEFERRED")
         rows = conn.execute(sql, params + [limit]).fetchall()
+        snapshot_fp = _read_fingerprint_from_conn(conn) or get_db_fingerprint()
 
         http_err_map = {
             400: "HTTP 400 Bad Request",
@@ -939,7 +902,7 @@ async def handle_query_bulk(request: web.Request) -> web.Response:
             "columns": cols,
             "rows": matrix,
             "count": len(matrix),
-            "db_fingerprint": get_db_fingerprint(),
+            "db_fingerprint": snapshot_fp,
             "available_models": _metadata_cache["models"] or [],
             "available_types": _metadata_cache["types"] or []
         }
@@ -1009,7 +972,21 @@ async def handle_server_status(request: web.Request) -> web.Response:
         return web.json_response({"error": str(e)}, status=502)
 
 
-async def handle_health(request: web.Request) -> web.Response:
+def _get_db_backup_info(db_path: Path) -> Dict[str, Any]:
+    bak_path = db_path.with_suffix(".db.bak")
+    bak_exists = bak_path.exists()
+    try:
+        bak_size = bak_path.stat().st_size if bak_exists else 0
+    except Exception:
+        bak_size = 0
+    return {
+        "db_backup_exists": bak_exists,
+        "db_backup_path": str(bak_path),
+        "db_backup_size_mb": round(bak_size / 1024 / 1024, 1) if bak_exists else 0,
+    }
+
+
+def _build_health_payload() -> Dict[str, Any]:
     db_path = get_db_path()
     db_exists = db_path.exists()
     dashboard_html = get_dashboard_html_path()
@@ -1017,14 +994,22 @@ async def handle_health(request: web.Request) -> web.Response:
         db_size = db_path.stat().st_size if db_exists else 0
     except Exception:
         db_size = 0
-    return web.json_response({
+    comp_meta = get_compaction_meta()
+    return {
         "status": "ok",
         "db_path": str(db_path),
         "db_exists": db_exists,
         "db_size_mb": round(db_size / 1024 / 1024, 1) if db_exists else 0,
         "db_fingerprint": get_db_fingerprint(),
+        "compaction_version": comp_meta.get("compaction_version"),
+        "last_compaction_ts": comp_meta.get("last_compaction_ts"),
+        **_get_db_backup_info(db_path),
         "dashboard_html": dashboard_html.exists(),
-    })
+    }
+
+
+async def handle_health(request: web.Request) -> web.Response:
+    return web.json_response(_build_health_payload())
 
 
 async def handle_costs(request: web.Request) -> web.Response:
@@ -1222,9 +1207,30 @@ async def handle_proxy_clear_logs(request: web.Request) -> web.Response:
 
 
 async def handle_db_compress(request: web.Request) -> web.Response:
-    """POST /api/db/compress — run db_compress.py maintenance script."""
-    res = await ProxyManager.run_db_compress()
-    status_code = 200 if res.get("success") else 500
+    """POST /api/db/compress — run db_compress.py maintenance script (retains .db.bak by default)."""
+    dry_run_q = str(request.query.get("dry_run", "")).strip().lower()
+    dry_run = dry_run_q in ("1", "true", "yes")
+    keep_backup = True
+    keep_q = request.query.get("keep_backup")
+    if keep_q is not None:
+        keep_backup = str(keep_q).strip().lower() not in ("0", "false", "no")
+
+    if request.can_read_body:
+        try:
+            body = await request.json()
+            if isinstance(body, dict):
+                if body.get("dry_run"):
+                    dry_run = True
+                if "keep_backup" in body:
+                    keep_backup = bool(body["keep_backup"])
+        except Exception:
+            pass
+    res = await ProxyManager.run_db_compress(
+        db_path=get_db_path(),
+        dry_run=dry_run,
+        keep_backup=keep_backup,
+    )
+    status_code = 200 if res.get("success") else (409 if res.get("busy") else 500)
     return web.json_response(res, status=status_code)
 
 
@@ -1430,21 +1436,7 @@ async def handle_control_panel_bundle(request: web.Request) -> web.Response:
     proxy_status = await ProxyManager.get_status(port=port)
 
     # 2. Database Health
-    db_path = get_db_path()
-    db_exists = db_path.exists()
-    dashboard_html = get_dashboard_html_path()
-    try:
-        db_size = db_path.stat().st_size if db_exists else 0
-    except Exception:
-        db_size = 0
-    health_data = {
-        "status": "ok",
-        "db_path": str(db_path),
-        "db_exists": db_exists,
-        "db_size_mb": round(db_size / 1024 / 1024, 1) if db_exists else 0,
-        "db_fingerprint": get_db_fingerprint(),
-        "dashboard_html": dashboard_html.exists(),
-    }
+    health_data = _build_health_payload()
 
     # 3. Routes config
     config_path = get_routes_config_path()
@@ -1497,13 +1489,6 @@ async def handle_dashboard_bundle(request: web.Request) -> web.Response:
             pass
 
     proxy_status = await ProxyManager.get_status()
-    db_path = get_db_path()
-    db_exists = db_path.exists()
-    try:
-        db_size = db_path.stat().st_size if db_exists else 0
-    except Exception:
-        db_size = 0
-
     config_path = get_routes_config_path()
     router = ModelRouter(config_path=config_path) if ModelRouter else None
     routes_data = router.to_dict(mask_keys=True) if router else {}
@@ -1511,14 +1496,7 @@ async def handle_dashboard_bundle(request: web.Request) -> web.Response:
     return web.json_response({
         "model_mapping": mapping,
         "model_costs": costs_data,
-        "health": {
-            "status": "ok",
-            "db_path": str(db_path),
-            "db_exists": db_exists,
-            "db_size_mb": round(db_size / 1024 / 1024, 1) if db_exists else 0,
-            "db_fingerprint": get_db_fingerprint(),
-            "dashboard_html": get_dashboard_html_path().exists(),
-        },
+        "health": _build_health_payload(),
         "proxy_status": proxy_status,
         "routes": routes_data,
     })

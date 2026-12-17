@@ -191,7 +191,7 @@ You do not need to memorize CLI flags. Once the dashboard at **`http://localhost
 - **Inspect Live Payloads & Reasoning Tokens** with the built-in real-time inspector.
 - **Track Spending & Costs** with date-aware pricing tiers and 1-click price auto-sync.
 - **Monitor Token Budgets** across a rolling 24-hour supervisor window.
-- **Run Database Maintenance & Compression** in one click to reclaim disk space.
+- **Run Database Maintenance & 30-Day Rollup Compression** in one click with automatic pre-compression backup (`.db.bak`) to reclaim disk space.
 
 ---
 

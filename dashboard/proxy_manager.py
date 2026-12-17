@@ -7,9 +7,12 @@ stream logs, and trigger database maintenance.
 """
 
 import asyncio
+import contextlib
 import ctypes
+import io
 import json
 import os
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -37,39 +40,14 @@ except ImportError:
         register_secret = lambda s: None
         _is_secret_var_name = lambda n: False
 
-def resolve_repo_root(start_file: Optional[Path] = None) -> Path:
-    """Accurately locate the repository root under Python and Nuitka standalone binary execution."""
-    for env_key in ("LLM_PROXY_REPO_ROOT", "REPO_ROOT"):
-        val = os.environ.get(env_key)
-        if val and Path(val).is_dir():
-            return Path(val).resolve()
+try:
+    from proxy.repo_paths import resolve_repo_root, REPO_ROOT
+except ImportError:
+    _repo_guess = Path(__file__).resolve().parent.parent
+    if str(_repo_guess) not in sys.path:
+        sys.path.insert(0, str(_repo_guess))
+    from proxy.repo_paths import resolve_repo_root, REPO_ROOT
 
-    start = (start_file or Path(__file__)).resolve()
-    for p in [start.parent] + list(start.parents):
-        if (p / "proxy" / "llm_telemetry_proxy.py").is_file():
-            return p
-        if (p / "proxy").is_dir() and ((p / "dashboard").is_dir() or (p / "data").is_dir()):
-            return p
-
-    try:
-        cwd = Path.cwd().resolve()
-        for p in [cwd] + list(cwd.parents):
-            if (p / "proxy" / "llm_telemetry_proxy.py").is_file():
-                return p
-            if (p / "proxy").is_dir() and ((p / "dashboard").is_dir() or (p / "data").is_dir()):
-                return p
-    except Exception:
-        pass
-
-    p = start.parent
-    if p.name.endswith(".dist"):
-        return p.parent.parent
-    if p.name == "dist":
-        return p.parent
-    return p.parent
-
-
-REPO_ROOT = resolve_repo_root(Path(__file__))
 DASHBOARD_DIR = REPO_ROOT / "dashboard"
 
 DEFAULT_PROXY_PORT = 9090
@@ -268,7 +246,7 @@ def get_persisted_token_budget() -> Dict[str, Any]:
             conn = sqlite3.connect(str(db_file), timeout=2.0)
             cur = conn.cursor()
             cur.execute("""
-                SELECT timestamp, (COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)) * COALESCE(calls_count, 1)
+                SELECT timestamp, COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)
                 FROM api_calls
                 WHERE timestamp >= ?
                 ORDER BY timestamp ASC
@@ -353,6 +331,7 @@ class ProxyManager:
     _last_known_port = DEFAULT_PROXY_PORT
     _last_known_upstream = None
     _last_known_token_limit = DEFAULT_TOKEN_LIMIT
+    _is_compressing = False
 
     @classmethod
     def read_pid_file(cls) -> Optional[int]:
@@ -699,39 +678,102 @@ class ProxyManager:
             return {"success": False, "error": str(e)}
 
     @classmethod
-    async def run_db_compress(cls) -> Dict[str, Any]:
-        """Trigger database compression script in a subprocess."""
-        compress_script = get_db_compress_script_path()
-        if not compress_script.exists():
+    def _resolve_python_executable(cls) -> Optional[str]:
+        exe_name = Path(sys.executable).name.lower()
+        if exe_name.startswith("python"):
+            return sys.executable
+        candidates = [
+            REPO_ROOT / ".venv" / "bin" / "python",
+            REPO_ROOT / ".venv" / "Scripts" / "python.exe",
+            Path.home() / "server" / ".venv" / "bin" / "python",
+        ]
+        for cand in candidates:
+            if cand.is_file():
+                return str(cand)
+        return shutil.which("python3") or shutil.which("python")
+
+    @classmethod
+    async def run_db_compress(
+        cls,
+        db_path: Optional[Path] = None,
+        dry_run: bool = False,
+        keep_backup: bool = True,
+    ) -> Dict[str, Any]:
+        """Trigger database compression script in a subprocess (or in-process fallback)."""
+        if cls._is_compressing:
             return {
                 "success": False,
-                "error": f"Compress script not found at {compress_script}",
+                "busy": True,
+                "error": "Database compression is already running.",
             }
 
+        compress_script = get_db_compress_script_path()
+        cls._is_compressing = True
         try:
-            proc = await asyncio.create_subprocess_exec(
-                sys.executable,
-                str(compress_script),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=str(REPO_ROOT),
-            )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=120.0)
-            out_str = stdout.decode("utf-8", errors="replace")
-            err_str = stderr.decode("utf-8", errors="replace")
+            py_exe = cls._resolve_python_executable()
+            if py_exe and compress_script.exists():
+                cmd = [py_exe, str(compress_script)]
+                if db_path is not None:
+                    cmd.extend(["--db", str(db_path)])
+                if dry_run:
+                    cmd.append("--dry-run")
+                elif keep_backup:
+                    cmd.append("--keep-backup")
 
+                env = dict(os.environ)
+                if db_path is not None:
+                    env["TELEMETRY_DB_PATH"] = str(db_path)
+
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    cwd=str(REPO_ROOT),
+                    env=env,
+                )
+                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=300.0)
+                out_str = stdout.decode("utf-8", errors="replace")
+                err_str = stderr.decode("utf-8", errors="replace")
+
+                return {
+                    "success": proc.returncode == 0,
+                    "exit_code": proc.returncode,
+                    "output": out_str + ("\nErrors:\n" + err_str if err_str else ""),
+                }
+
+            # Fallback when running inside a standalone Nuitka binary without external Python
+            try:
+                from proxy.db_compress import compress as run_compress_fn
+            except ImportError:
+                from db_compress import compress as run_compress_fn
+
+            def _run_in_thread():
+                buf_out = io.StringIO()
+                buf_err = io.StringIO()
+                with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                    summary = run_compress_fn(
+                        dry_run=dry_run,
+                        db_path=db_path,
+                        keep_backup=(keep_backup and not dry_run),
+                    )
+                return summary, buf_out.getvalue(), buf_err.getvalue()
+
+            summary, out_str, err_str = await asyncio.wait_for(asyncio.to_thread(_run_in_thread), timeout=300.0)
             return {
-                "success": proc.returncode == 0,
-                "exit_code": proc.returncode,
+                "success": True,
+                "exit_code": 0,
+                "summary": summary,
                 "output": out_str + ("\nErrors:\n" + err_str if err_str else ""),
             }
         except asyncio.TimeoutError:
             return {
                 "success": False,
-                "error": "Database compression timed out after 120 seconds.",
+                "error": "Database compression timed out after 300 seconds.",
             }
         except Exception as e:
             return {
                 "success": False,
                 "error": f"Failed to run database compressor: {str(e)}",
             }
+        finally:
+            cls._is_compressing = False

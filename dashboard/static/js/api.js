@@ -380,11 +380,15 @@ const TelemetryAPI = (() => {
   }
 
   /**
-   * POST /api/db/compress — triggers historical database compression.
+   * POST /api/db/compress — triggers historical database compression (retains .db.bak by default).
    */
-  async function runDbCompress() {
+  async function runDbCompress(options = { keep_backup: true }) {
     const url = `${BASE_URL}/api/db/compress`;
-    const response = await fetchWithRetry(url, { method: 'POST' });
+    const response = await fetchWithRetry(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(options),
+    });
     return handleResponse(response);
   }
 

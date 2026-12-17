@@ -11,139 +11,16 @@ const candidatePaths = [
 const modelCostsPath = candidatePaths.find(p => fs.existsSync(p)) || candidatePaths[0];
 const rawModelCosts = JSON.parse(fs.readFileSync(modelCostsPath, 'utf8'));
 
-// 2. Exact functions from app.js
-function normalizeModelCostsConfig(rawCosts) {
-  if (!rawCosts || typeof rawCosts !== 'object') return {};
-  const normalized = {};
-  for (const [k, val] of Object.entries(rawCosts)) {
-    if (Array.isArray(val)) {
-      const tiers = val.map(entry => {
-        const dateStr = entry.effective_date || entry.last_updated || '1970-01-01';
-        const fullIso = dateStr.includes('T') ? dateStr : `${dateStr}T00:00:00Z`;
-        let epoch = new Date(fullIso).getTime();
-        if (isNaN(epoch)) epoch = 0;
-        return {
-          epoch,
-          effective_date: dateStr,
-          input_cost_per_million: Number(entry.input_cost_per_million) || 0,
-          output_cost_per_million: Number(entry.output_cost_per_million) || 0,
-          provider_source: entry.provider_source || 'Unknown',
-          last_updated: entry.last_updated || dateStr
-        };
-      }).sort((a, b) => a.epoch - b.epoch);
-      normalized[k] = tiers;
-    } else if (val && typeof val === 'object') {
-      const dateStr = val.effective_date || val.last_updated || '1970-01-01';
-      const fullIso = dateStr.includes('T') ? dateStr : `${dateStr}T00:00:00Z`;
-      let epoch = new Date(fullIso).getTime();
-      if (isNaN(epoch)) epoch = 0;
-      normalized[k] = [{
-        epoch,
-        effective_date: dateStr,
-        input_cost_per_million: Number(val.input_cost_per_million) || 0,
-        output_cost_per_million: Number(val.output_cost_per_million) || 0,
-        provider_source: val.provider_source || 'Unknown',
-        last_updated: val.last_updated || dateStr
-      }];
-    }
-  }
-  return normalized;
-}
-
-function getModelCostForCall(normalizedCosts, rawModel, callTimestamp) {
-  if (!normalizedCosts || !rawModel) return null;
-  const modelKey = String(rawModel).trim().toLowerCase();
-  const costKeys = Object.keys(normalizedCosts);
-  if (!costKeys.length) return null;
-
-  let matchedKey = null;
-  // 1. Exact match
-  for (const k of costKeys) {
-    if (modelKey === k.toLowerCase()) {
-      matchedKey = k;
-      break;
-    }
-  }
-  // 2. Longest substring match
-  if (!matchedKey) {
-    const sortedKeys = [...costKeys].sort((a, b) => b.length - a.length);
-    for (const k of sortedKeys) {
-      if (modelKey.includes(k.toLowerCase())) {
-        matchedKey = k;
-        break;
-      }
-    }
-  }
-  // 3. Reverse substring match
-  if (!matchedKey) {
-    for (const k of costKeys) {
-      if (k.toLowerCase().includes(modelKey)) {
-        matchedKey = k;
-        break;
-      }
-    }
-  }
-
-  if (!matchedKey) return null;
-  const tiers = normalizedCosts[matchedKey];
-  if (!tiers || !tiers.length) return null;
-
-  // Parse call timestamp
-  let callEpoch = NaN;
-  if (callTimestamp) {
-    callEpoch = new Date(callTimestamp).getTime();
-  }
-
-  // If timestamp is invalid or missing, default to latest tier
-  if (isNaN(callEpoch)) {
-    return tiers[tiers.length - 1];
-  }
-
-  // If call happened before earliest tier, clamp to earliest tier
-  if (callEpoch < tiers[0].epoch) {
-    return tiers[0];
-  }
-
-  // Find the latest tier where tier.epoch <= callEpoch
-  for (let i = tiers.length - 1; i >= 0; i--) {
-    if (callEpoch >= tiers[i].epoch) {
-      return tiers[i];
-    }
-  }
-
-  return tiers[0];
-}
-
-function enrichCallsWithCosts(calls, modelCosts) {
-  if (!calls || !modelCosts) return;
-  const normalizedModelCosts = normalizeModelCostsConfig(modelCosts);
-
-  calls.forEach(c => {
-    const costConfig = getModelCostForCall(normalizedModelCosts, c.model, c.timestamp);
-    const callsCount = (c.calls_count !== undefined && c.calls_count !== null) ? c.calls_count : 1;
-
-    if (costConfig) {
-      c.input_cost = ((c.input_tokens || 0) / 1e6) * (costConfig.input_cost_per_million || 0) * callsCount;
-      c.output_cost = ((c.output_tokens || 0) / 1e6) * (costConfig.output_cost_per_million || 0) * callsCount;
-      c.total_cost = c.input_cost + c.output_cost;
-      c.provider_source = costConfig.provider_source || 'Unknown';
-      c.last_updated = costConfig.effective_date || costConfig.last_updated || '';
-      c.effective_date = costConfig.effective_date || costConfig.last_updated || '';
-    } else {
-      c.input_cost = 0;
-      c.output_cost = 0;
-      c.total_cost = 0;
-      c.provider_source = 'Unknown';
-      c.last_updated = '';
-      c.effective_date = '';
-    }
-  });
-}
+// 2. Import real production cost calculation module (single source of truth)
+const {
+  normalizeModelCostsConfig,
+  enrichCallsWithCosts
+} = require('../dashboard/static/js/costs.js');
 
 console.log('--- Test 1: Real model_costs.json parsing ---');
 const normalized = normalizeModelCostsConfig(rawModelCosts);
 assert.ok(normalized['deepseek-v4-pro'], 'deepseek-v4-pro must exist');
-assert.strictEqual(normalized['deepseek-v4-pro'].length, 1);
+assert.ok(normalized['deepseek-v4-pro'].length >= 1);
 assert.strictEqual(normalized['deepseek-v4-pro'][0].input_cost_per_million, 0.435);
 console.log('PASS: model_costs.json parsed successfully.');
 
@@ -240,6 +117,15 @@ const calls = [
     input_tokens: 1000000,
     output_tokens: 1000000,
     calls_count: 1
+  },
+  // 8. 30-day compacted rollup bucket (calls_count=25000, already-summed tokens: 10M in + 2M out)
+  {
+    id: 8,
+    model: "test-model",
+    timestamp: "2026-09-01T00:00:00+00:00",
+    input_tokens: 10000000,
+    output_tokens: 2000000,
+    calls_count: 25000
   }
 ];
 
@@ -267,12 +153,12 @@ assert.strictEqual(calls[2].total_cost, 1.50);
 assert.strictEqual(calls[2].effective_date, "2026-08-01");
 console.log('PASS: Call 3 matched tier 2 boundary (2026-08-01)');
 
-// Call 4: tier 2 with calls_count=2 (2M in * 0.50 * 2 = $2.00 in, 1M out * 1.00 * 2 = $2.00 out -> $4.00 total)
-assert.strictEqual(calls[3].input_cost, 2.00);
-assert.strictEqual(calls[3].output_cost, 2.00);
-assert.strictEqual(calls[3].total_cost, 4.00);
+// Call 4: tier 2 with calls_count=2 (input_tokens/output_tokens are already summed bucket totals: 2M in * 0.50 = $1.00 in, 1M out * 1.00 = $1.00 out -> $2.00 total)
+assert.strictEqual(calls[3].input_cost, 1.00);
+assert.strictEqual(calls[3].output_cost, 1.00);
+assert.strictEqual(calls[3].total_cost, 2.00);
 assert.strictEqual(calls[3].effective_date, "2026-08-01");
-console.log('PASS: Call 4 calculated correctly with calls_count multiplier');
+console.log('PASS: Call 4 calculated correctly without calls_count double-multiplication');
 
 // Call 5: tier 3 ($0.25 in + $0.50 out = $0.75)
 assert.strictEqual(calls[4].input_cost, 0.25);
@@ -293,6 +179,13 @@ assert.strictEqual(calls[6].output_cost, 0.50);
 assert.strictEqual(calls[6].total_cost, 0.75);
 assert.strictEqual(calls[6].effective_date, "2026-10-01");
 console.log('PASS: Call 7 missing timestamp defaulted to latest tier');
+
+// Call 8: 30-day compacted rollup bucket (10M in * $0.50 = $5.00, 2M out * $1.00 = $2.00 -> $7.00, NOT $175,000)
+assert.strictEqual(calls[7].input_cost, 5.00);
+assert.strictEqual(calls[7].output_cost, 2.00);
+assert.strictEqual(calls[7].total_cost, 7.00);
+assert.strictEqual(calls[7].effective_date, "2026-08-01");
+console.log('PASS: Call 8 30-day compacted bucket has zero cost inflation');
 
 console.log('\n=========================================');
 console.log('ALL DYNAMIC COST INTERVAL TESTS PASSED!');

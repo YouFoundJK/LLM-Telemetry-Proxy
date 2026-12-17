@@ -6,24 +6,51 @@ This document covers operational best practices for maintaining the LLM Telemetr
 
 ## 🗄 Database Compaction (`db_compress.py`)
 
-As millions of LLM requests are processed, the SQLite database grows. The built-in database compressor aggregates historical calls older than 14 days into 2-week summary buckets.
+As millions of LLM requests are processed, the SQLite database grows. The built-in database compressor keeps the most recent 30 days of data untouched as raw per-call rows, and aggregates historical calls older than 30 days into 30-day summary buckets.
 
 ### Manual CLI Execution
 
 ```bash
-# 1. Preview changes without modifying data
+# 1. Read-only preview without modifying data
 python proxy/db_compress.py --dry-run
 
-# 2. Execute database compression
+# 2. Execute 30-day rollup database compression (auto-cleans .db.bak on success)
 python proxy/db_compress.py
+
+# 3. Execute and keep the verified pre-compression backup (.db.bak) on disk
+python proxy/db_compress.py --keep-backup
+
+# 4. Additional optional flags
+python proxy/db_compress.py --db data/llm_telemetry.db --keep-days 30 --bucket-days 30 --skip-disk-check --skip-vacuum
 ```
 
-### Triggering via Dashboard API
+### Triggering via Dashboard Control Panel & API
 
-You can also trigger database compression from the Dashboard UI or via HTTP:
+Click **Run Database Compression (`db_compress.py`)** in the Dashboard **Control Panel -> Database Maintenance** card, or call the HTTP endpoint:
 
 ```bash
+# Preview dry-run via API
+curl -X POST "http://localhost:9118/api/db/compress?dry_run=1"
+
+# Execute compression via API (creates, verifies, and retains data/llm_telemetry.db.bak by default)
 curl -X POST http://localhost:9118/api/db/compress
+```
+
+Before modifying any rows, `db_compress.py`:
+1. Acquires an exclusive file lock (`<db>.compress.lock`) and checks free disk space.
+2. Creates a WAL-safe online backup (`data/llm_telemetry.db.bak`) via `sqlite3.Connection.backup()` and verifies it with `PRAGMA quick_check`.
+3. Automatically repairs any secondary index desync via `REINDEX` if needed.
+4. Swaps dirty 30-day buckets inside an invariant-checked `BEGIN IMMEDIATE` transaction and reclaims space with `VACUUM` + `PRAGMA wal_checkpoint(TRUNCATE)`.
+
+When triggered from the Dashboard Control Panel (or CLI with `--keep-backup`), `data/llm_telemetry.db.bak` is retained on disk and displayed in the Database Maintenance card. Subsequent no-op clicks (`0` dirty rows) return early without overwriting the saved `.db.bak`.
+
+### Restoring from Backup (`llm_telemetry.db.bak`)
+
+```bash
+./start.sh stop --all
+rm -f data/llm_telemetry.db-wal data/llm_telemetry.db-shm
+cp data/llm_telemetry.db.bak data/llm_telemetry.db
+./start.sh start --with-proxy
 ```
 
 ### Automation via Cron
