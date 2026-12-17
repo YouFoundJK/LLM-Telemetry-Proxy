@@ -104,6 +104,8 @@ from proxy.payload_inspector import (
     handle_raw_log_recent,
     handle_raw_log_clear,
     handle_raw_log_stream,
+    handle_token_budget_get,
+    handle_token_budget_save,
 )
 
 import proxy.proxy_stream as proxy_stream
@@ -261,6 +263,12 @@ def create_app():
     app.router.add_get("/v1/raw-log/stream", handle_raw_log_stream)
     app.router.add_get("/raw-log/stream", handle_raw_log_stream)
 
+    # Token budget routes
+    app.router.add_get("/v1/token-budget", handle_token_budget_get)
+    app.router.add_get("/token-budget", handle_token_budget_get)
+    app.router.add_post("/v1/token-budget", handle_token_budget_save)
+    app.router.add_post("/token-budget", handle_token_budget_save)
+
     app.router.add_route("*", "/v1/{tail:.*}", handle_proxy)
     app.router.add_get("/health", handle_health)
     app.router.add_get("/", handle_health)
@@ -276,7 +284,7 @@ def main():
     parser.add_argument("--port", type=int, default=LISTEN_PORT, help="Listen port (default 9090)")
     parser.add_argument("--host", type=str, default=LISTEN_HOST, help="Listen host (default 0.0.0.0)")
     parser.add_argument("--upstream", type=str, default=proxy_forwarder.UPSTREAM, help="Upstream API base URL")
-    parser.add_argument("--token-limit", type=int, default=DAILY_TOKEN_LIMIT, help="Daily token budget cap (default 480000000)")
+    parser.add_argument("--token-limit", type=int, default=None, help="Override daily token budget cap (default: persisted in data/token_budget.json, or 480000000)")
     parser.add_argument("--max-concurrent", type=int, default=MAX_CONCURRENT, help="Override the default route's max concurrent requests (default: value saved in model_routes.json)")
     parser.add_argument("--slot-cooldown-ms", type=int, default=SLOT_COOLDOWN_MS, help="Override the default route's slot cooldown gap in ms (default: value saved in model_routes.json)")
     parser.add_argument("--retry-429-max", type=int, default=RETRY_429_MAX, help="Override the default route's max retries on transient errors (default: value saved in model_routes.json, 0 disables)")
@@ -286,7 +294,6 @@ def main():
 
     LISTEN_PORT = args.port
     LISTEN_HOST = args.host
-    DAILY_TOKEN_LIMIT = args.token_limit
     MAX_CONCURRENT = args.max_concurrent
     SLOT_COOLDOWN_MS = args.slot_cooldown_ms
     RETRY_429_MAX = args.retry_429_max
@@ -301,9 +308,16 @@ def main():
     _apply_default_route_overrides(curr_router, MAX_CONCURRENT, SLOT_COOLDOWN_MS, RETRY_429_MAX, upstream_override)
     proxy_forwarder.UPSTREAM = curr_router.default_rule.upstream_url or curr_router.default_upstream_url
 
-    _token_budget.daily_limit = DAILY_TOKEN_LIMIT
     _token_budget.db_path = p_db
-    _token_budget._load_state()
+    _token_budget.state_file = p_db.parent / "token_budget.json"
+    resolved_limit = (
+        args.token_limit
+        if args.token_limit is not None
+        else telemetry_db.read_persisted_daily_limit(_token_budget.state_file)
+    )
+    DAILY_TOKEN_LIMIT = resolved_limit if resolved_limit is not None else telemetry_db.DAILY_TOKEN_LIMIT
+    _token_budget.daily_limit = DAILY_TOKEN_LIMIT
+    _token_budget._load_state(save=True)
 
     curr_router.set_tlog(_tlog)
     _proxy_authenticator.set_env_file(curr_router.env_path)

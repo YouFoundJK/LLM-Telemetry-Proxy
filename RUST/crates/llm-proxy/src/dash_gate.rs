@@ -3,7 +3,7 @@ use axum::body::{to_bytes, Body};
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, post};
+use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
 use pin_project_lite::pin_project;
@@ -47,6 +47,14 @@ impl ProxyController {
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub async fn is_running(&self) -> bool {
+        self.inner.lock().await.is_some()
     }
 
     pub async fn start(&self) -> Result<(), String> {
@@ -244,8 +252,15 @@ impl DashGate {
         }
     }
 
+    fn data_dir(&self) -> PathBuf {
+        self.db_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.repo_root.join("data"))
+    }
+
     fn cleanup_dashboard_files(&self) {
-        let data_dir = self.repo_root.join("data");
+        let data_dir = self.data_dir();
         let _ = fs::remove_file(data_dir.join(".dashboard.pid"));
         let _ = fs::remove_file(data_dir.join(".dashboard.port"));
     }
@@ -275,7 +290,7 @@ impl DashGate {
         }
 
         let internal_port = pick_free_loopback_port()?;
-        let data_dir = self.repo_root.join("data");
+        let data_dir = self.data_dir();
         let _ = fs::create_dir_all(&data_dir);
         let dash_log = data_dir.join("dashboard.log");
         let log_file = fs::OpenOptions::new()
@@ -297,9 +312,21 @@ impl DashGate {
             .env("LLM_PROXY_REPO_ROOT", &self.repo_root)
             .env("REPO_ROOT", &self.repo_root)
             .env("TELEMETRY_DB_PATH", &self.db_path)
+            .env("LLM_PROXY_DATA_DIR", &data_dir)
+            .env("LLM_PROXY_PORT", self.proxy_controller.port().to_string())
+            .env("LOGGER_FILE_PATH", &self.app_state.raw_inspector.logger_file)
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(log_err))
             .kill_on_drop(true);
+        if let Some(rp) = self.app_state.router.config_path() {
+            cmd.env("LLM_PROXY_ROUTES_FILE", rp);
+        }
+        if let Some(ep) = self.app_state.router.env_path() {
+            cmd.env("LLM_PROXY_ENV_FILE", ep);
+        }
+        if let Some(lp) = self.app_state.logger.log_path() {
+            cmd.env("LLM_PROXY_LOG_FILE", lp);
+        }
 
         self.app_state.tlog(&format!(
             "[dash-gate] Waking on-demand dashboard server.py on 127.0.0.1:{internal_port}..."
@@ -397,14 +424,45 @@ pub fn build_dash_gate_router(gate: Arc<DashGate>) -> Router {
         .route("/api/proxy/start", post(handle_proxy_start_intercept))
         .route("/api/proxy/stop", post(handle_proxy_stop_intercept))
         .route("/api/proxy/restart", post(handle_proxy_restart_intercept))
+        .route("/api/proxy/clear-logs", post(handle_proxy_clear_logs_intercept))
+        .route(
+            "/api/proxy/token-budget",
+            get(handle_dash_token_budget_get).post(handle_dash_token_budget_post),
+        )
         .fallback(any(handle_dash_proxy))
         .with_state(gate)
 }
 
-fn apply_proxy_control_overrides(gate: &DashGate, body: Option<&Value>) {
+async fn build_gate_proxy_status(gate: &DashGate) -> Value {
+    let running = gate.proxy_controller.is_running().await;
+    let tb = gate.app_state.budget.get_status();
+    json!({
+        "running": running,
+        "pid": std::process::id(),
+        "port": gate.proxy_controller.port(),
+        "host": gate.proxy_controller.host(),
+        "upstream": gate.app_state.router.default_upstream_url(),
+        "token_limit": tb.daily_limit,
+        "health_ok": running,
+        "token_budget": tb,
+    })
+}
+
+async fn apply_proxy_control_overrides(gate: &DashGate, body: Option<&Value>) {
     let Some(obj) = body.and_then(|v| v.as_object()) else {
         return;
     };
+    if let Some(new_limit) = obj
+        .get("token_limit")
+        .or_else(|| obj.get("daily_limit"))
+        .and_then(proxy_types::parse_token_limit_value)
+    {
+        let budget = Arc::clone(&gate.app_state.budget);
+        let _ = tokio::task::spawn_blocking(move || budget.set_daily_limit(new_limit)).await;
+        gate.app_state.tlog(&format!(
+            "[telemetry] Daily token cap updated to {new_limit} tokens (persisted to token_budget.json)"
+        ));
+    }
     let upstream = obj
         .get("upstream")
         .and_then(|v| v.as_str())
@@ -433,13 +491,19 @@ fn apply_proxy_control_overrides(gate: &DashGate, body: Option<&Value>) {
     }
 }
 
-fn proxy_ctrl_json_response(res: Result<(), String>, ok_msg: String) -> Response {
+fn proxy_ctrl_json_response(
+    res: Result<(), String>,
+    ok_msg: String,
+    status: Option<Value>,
+) -> Response {
     match res {
-        Ok(()) => (
-            StatusCode::OK,
-            Json(json!({ "success": true, "message": ok_msg })),
-        )
-            .into_response(),
+        Ok(()) => {
+            let mut payload = json!({ "success": true, "message": ok_msg });
+            if let Some(st) = status {
+                payload["status"] = st;
+            }
+            (StatusCode::OK, Json(payload)).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "success": false, "error": e })),
@@ -455,11 +519,17 @@ async fn handle_proxy_start_intercept(
     let _guard = DashActivityGuard::new(Arc::clone(&gate));
     let res = gate.proxy_controller.start().await;
     if res.is_ok() {
-        apply_proxy_control_overrides(&gate, body.as_ref().map(|b| &b.0));
+        apply_proxy_control_overrides(&gate, body.as_ref().map(|b| &b.0)).await;
     }
+    let status = if res.is_ok() {
+        Some(build_gate_proxy_status(&gate).await)
+    } else {
+        None
+    };
     proxy_ctrl_json_response(
         res,
         format!("Proxy started on port {}.", gate.proxy_controller.port()),
+        status,
     )
 }
 
@@ -468,6 +538,16 @@ async fn handle_proxy_stop_intercept(State(gate): State<Arc<DashGate>>) -> Respo
     proxy_ctrl_json_response(
         gate.proxy_controller.stop().await,
         "Proxy stopped successfully.".to_string(),
+        None,
+    )
+}
+
+async fn handle_proxy_clear_logs_intercept(State(gate): State<Arc<DashGate>>) -> Response {
+    let _guard = DashActivityGuard::new(Arc::clone(&gate));
+    proxy_ctrl_json_response(
+        gate.app_state.logger.clear_log_file(),
+        "Proxy logs cleared.".to_string(),
+        None,
     )
 }
 
@@ -478,12 +558,69 @@ async fn handle_proxy_restart_intercept(
     let _guard = DashActivityGuard::new(Arc::clone(&gate));
     let res = gate.proxy_controller.restart().await;
     if res.is_ok() {
-        apply_proxy_control_overrides(&gate, body.as_ref().map(|b| &b.0));
+        apply_proxy_control_overrides(&gate, body.as_ref().map(|b| &b.0)).await;
     }
+    let status = if res.is_ok() {
+        Some(build_gate_proxy_status(&gate).await)
+    } else {
+        None
+    };
     proxy_ctrl_json_response(
         res,
         format!("Proxy restarted on port {}.", gate.proxy_controller.port()),
+        status,
     )
+}
+
+async fn handle_dash_token_budget_get(State(gate): State<Arc<DashGate>>) -> Response {
+    let _guard = DashActivityGuard::new(Arc::clone(&gate));
+    Json(serde_json::to_value(gate.app_state.budget.get_status()).unwrap_or_else(|_| json!({})))
+        .into_response()
+}
+
+async fn handle_dash_token_budget_post(
+    State(gate): State<Arc<DashGate>>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let _guard = DashActivityGuard::new(Arc::clone(&gate));
+    let new_limit = body
+        .as_ref()
+        .and_then(|b| b.0.as_object())
+        .and_then(|obj| obj.get("token_limit").or_else(|| obj.get("daily_limit")))
+        .and_then(proxy_types::parse_token_limit_value);
+
+    let Some(new_limit) = new_limit else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "success": false,
+                "error": "Invalid or missing token_limit / daily_limit"
+            })),
+        )
+            .into_response();
+    };
+
+    let budget = Arc::clone(&gate.app_state.budget);
+    let tb = tokio::task::spawn_blocking(move || budget.set_daily_limit(new_limit))
+        .await
+        .unwrap_or_else(|_| gate.app_state.budget.get_status());
+
+    gate.app_state.tlog(&format!(
+        "[telemetry] [ADMIN ACTION] Daily token cap updated to {new_limit} tokens (persisted to token_budget.json)"
+    ));
+
+    let status = build_gate_proxy_status(&gate).await;
+    (
+        StatusCode::OK,
+        Json(json!({
+            "success": true,
+            "token_limit": new_limit,
+            "daily_limit": new_limit,
+            "token_budget": tb,
+            "status": status,
+        })),
+    )
+        .into_response()
 }
 
 async fn handle_dash_proxy(State(gate): State<Arc<DashGate>>, req: Request) -> Response {

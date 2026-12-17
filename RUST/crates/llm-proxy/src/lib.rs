@@ -37,6 +37,14 @@ pub fn build_proxy_router(state: Arc<AppState>) -> Router {
         .route("/raw-log/clear", post(inspector::handle_raw_log_clear))
         .route("/v1/raw-log/stream", get(inspector::handle_raw_log_stream))
         .route("/raw-log/stream", get(inspector::handle_raw_log_stream))
+        .route(
+            "/v1/token-budget",
+            get(inspector::handle_token_budget_get).post(inspector::handle_token_budget_save),
+        )
+        .route(
+            "/token-budget",
+            get(inspector::handle_token_budget_get).post(inspector::handle_token_budget_save),
+        )
         .route("/v1/{*tail}", any(forwarder::handle_proxy))
         .route("/health", get(inspector::handle_health))
         .route("/", get(inspector::handle_health))

@@ -62,9 +62,9 @@ except ImportError:
             return json.dumps(obj).encode("utf-8")
 
 try:
-    from proxy_manager import ProxyManager
+    from proxy_manager import ProxyManager, get_persisted_token_budget, persist_daily_token_limit_file
 except ImportError:
-    from dashboard.proxy_manager import ProxyManager
+    from dashboard.proxy_manager import ProxyManager, get_persisted_token_budget, persist_daily_token_limit_file
 
 try:
     from proxy.proxy_auth import (
@@ -186,6 +186,12 @@ def get_model_costs_path() -> Path:
     return candidates[0]
 
 def get_routes_config_path() -> Path:
+    env_routes = os.environ.get("LLM_PROXY_ROUTES_FILE")
+    if env_routes:
+        return Path(env_routes)
+    env_data = os.environ.get("LLM_PROXY_DATA_DIR")
+    if env_data:
+        return Path(env_data) / "model_routes.json"
     candidates = [
         REPO_ROOT / "data" / "model_routes.json",
         DASHBOARD_DIR / "data" / "model_routes.json",
@@ -400,6 +406,47 @@ async def cors_middleware(request: web.Request, handler):
 
 # ── API Endpoints ───────────────────────────────────────────────────────────
 
+def _normalize_iso_utc_micros(ts_str: Optional[str]) -> Optional[str]:
+    """Normalize any ISO-8601 timestamp string to Rust/Python canonical UTC microsecond format (+00:00)."""
+    if not ts_str:
+        return ts_str
+    raw = str(ts_str).strip()
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+        return dt.strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
+    except Exception:
+        return raw
+
+
+def _expand_model_filter_lower(models: list[str], mapping: dict) -> list[str]:
+    expanded = []
+    for m in models:
+        m_lower = m.lower().strip()
+        expanded.append(m_lower)
+        for alias_key, target in mapping.items():
+            alias_lower = alias_key.lower().strip()
+            if m_lower == alias_lower:
+                if isinstance(target, str):
+                    expanded.append(target.lower().strip())
+                elif isinstance(target, dict):
+                    expanded.extend(str(v).lower().strip() for v in target.values())
+                elif isinstance(target, list):
+                    expanded.extend(str(v).lower().strip() for v in target)
+            elif isinstance(target, str) and m_lower == target.lower().strip():
+                expanded.append(alias_lower)
+            elif isinstance(target, dict) and any(m_lower == str(v).lower().strip() for v in target.values()):
+                expanded.append(alias_lower)
+            elif isinstance(target, list) and any(m_lower == str(v).lower().strip() for v in target):
+                expanded.append(alias_lower)
+    return list(dict.fromkeys(x for x in expanded if x))
+
+
 async def handle_query(request: web.Request) -> web.Response:
     """GET /api/query — flexible query with filters."""
     try:
@@ -418,30 +465,11 @@ async def handle_query(request: web.Request) -> web.Response:
 
         models = request.query.getall("model", None)
         if models:
-            expanded_models = []
-            for m in models:
-                expanded_models.append(m)
-                m_lower = m.lower().strip()
-                for alias_key, target in mapping.items():
-                    alias_lower = alias_key.lower().strip()
-                    if m_lower == alias_lower:
-                        if isinstance(target, str):
-                            expanded_models.append(target)
-                        elif isinstance(target, dict):
-                            expanded_models.extend(target.values())
-                        elif isinstance(target, list):
-                            expanded_models.extend(target)
-                    elif isinstance(target, str) and m_lower == target.lower().strip():
-                        expanded_models.append(alias_key)
-                    elif isinstance(target, dict) and any(m_lower == str(v).lower().strip() for v in target.values()):
-                        expanded_models.append(alias_key)
-                    elif isinstance(target, list) and any(m_lower == str(v).lower().strip() for v in target):
-                        expanded_models.append(alias_key)
-            expanded_models = list(set(expanded_models))
-            
-            placeholders = ",".join("?" for _ in expanded_models)
-            where_parts.append(f"model IN ({placeholders})")
-            params.extend(expanded_models)
+            expanded_models = _expand_model_filter_lower(models, mapping)
+            if expanded_models:
+                placeholders = ",".join("?" for _ in expanded_models)
+                where_parts.append(f"LOWER(model) IN ({placeholders})")
+                params.extend(expanded_models)
 
         call_types = request.query.getall("call_type", None)
         if call_types:
@@ -449,12 +477,12 @@ async def handle_query(request: web.Request) -> web.Response:
             where_parts.append(f"call_type IN ({placeholders})")
             params.extend(call_types)
 
-        from_ts = request.query.get("from")
+        from_ts = _normalize_iso_utc_micros(request.query.get("from"))
         if from_ts:
             where_parts.append("timestamp >= ?")
             params.append(from_ts)
 
-        to_ts = request.query.get("to")
+        to_ts = _normalize_iso_utc_micros(request.query.get("to"))
         if to_ts:
             where_parts.append("timestamp <= ?")
             params.append(to_ts)
@@ -748,46 +776,28 @@ async def handle_query_bulk(request: web.Request) -> web.Response:
             except ValueError:
                 pass
 
-        since_ts = request.query.get("since_ts")
+        since_ts = _normalize_iso_utc_micros(request.query.get("since_ts"))
         if since_ts and not since_id:
             where_parts.append("timestamp > ?")
             params.append(since_ts)
 
-        from_ts = request.query.get("from")
+        from_ts = _normalize_iso_utc_micros(request.query.get("from"))
         if from_ts:
             where_parts.append("timestamp >= ?")
             params.append(from_ts)
 
-        to_ts = request.query.get("to")
+        to_ts = _normalize_iso_utc_micros(request.query.get("to"))
         if to_ts:
             where_parts.append("timestamp <= ?")
             params.append(to_ts)
 
         models = request.query.getall("model", None)
         if models:
-            expanded_models = []
-            for m in models:
-                expanded_models.append(m)
-                m_lower = m.lower().strip()
-                for alias_key, target in mapping.items():
-                    alias_lower = alias_key.lower().strip()
-                    if m_lower == alias_lower:
-                        if isinstance(target, str):
-                            expanded_models.append(target)
-                        elif isinstance(target, dict):
-                            expanded_models.extend(target.values())
-                        elif isinstance(target, list):
-                            expanded_models.extend(target)
-                    elif isinstance(target, str) and m_lower == target.lower().strip():
-                        expanded_models.append(alias_key)
-                    elif isinstance(target, dict) and any(m_lower == str(v).lower().strip() for v in target.values()):
-                        expanded_models.append(alias_key)
-                    elif isinstance(target, list) and any(m_lower == str(v).lower().strip() for v in target):
-                        expanded_models.append(alias_key)
-            expanded_models = list(set(expanded_models))
-            placeholders = ",".join("?" for _ in expanded_models)
-            where_parts.append(f"model IN ({placeholders})")
-            params.extend(expanded_models)
+            expanded_models = _expand_model_filter_lower(models, mapping)
+            if expanded_models:
+                placeholders = ",".join("?" for _ in expanded_models)
+                where_parts.append(f"LOWER(model) IN ({placeholders})")
+                params.extend(expanded_models)
 
         call_types = request.query.getall("call_type", None)
         if call_types:
@@ -1147,7 +1157,11 @@ async def handle_proxy_start(request: web.Request) -> web.Response:
     if not upstream:
         upstream = "https://llm.ai.e-infra.cz/v1"
 
-    token_limit = parse_token_limit(data.get("token_limit", 480_000_000))
+    persisted_limit = get_persisted_token_budget().get("daily_limit", 480_000_000)
+    raw_limit = data.get("token_limit") if "token_limit" in data else data.get("daily_limit")
+    token_limit = parse_token_limit(raw_limit, default=persisted_limit) if raw_limit is not None else persisted_limit
+    if raw_limit is not None:
+        persist_daily_token_limit_file(token_limit)
     max_concurrent = int(data.get("max_concurrent")) if data.get("max_concurrent") is not None else None
     slot_cooldown_ms = int(data.get("slot_cooldown_ms")) if data.get("slot_cooldown_ms") is not None else None
     retry_429_max = int(data.get("retry_429_max")) if data.get("retry_429_max") is not None else None
@@ -1200,7 +1214,11 @@ async def handle_proxy_restart(request: web.Request) -> web.Response:
     if not upstream:
         upstream = "https://llm.ai.e-infra.cz/v1"
 
-    token_limit = parse_token_limit(data.get("token_limit", 480_000_000))
+    persisted_limit = get_persisted_token_budget().get("daily_limit", 480_000_000)
+    raw_limit = data.get("token_limit") if "token_limit" in data else data.get("daily_limit")
+    token_limit = parse_token_limit(raw_limit, default=persisted_limit) if raw_limit is not None else persisted_limit
+    if raw_limit is not None:
+        persist_daily_token_limit_file(token_limit)
     max_concurrent = int(data.get("max_concurrent")) if data.get("max_concurrent") is not None else None
     slot_cooldown_ms = int(data.get("slot_cooldown_ms")) if data.get("slot_cooldown_ms") is not None else None
     retry_429_max = int(data.get("retry_429_max")) if data.get("retry_429_max") is not None else None
@@ -1217,6 +1235,49 @@ async def handle_proxy_restart(request: web.Request) -> web.Response:
     )
     status_code = 200 if res.get("success") else 500
     return web.json_response(res, status=status_code)
+
+
+async def handle_proxy_token_budget_get(request: web.Request) -> web.Response:
+    """GET /api/proxy/token-budget — return persisted/live 24h token budget status."""
+    status = await ProxyManager.get_status()
+    return web.json_response(status.get("token_budget") or get_persisted_token_budget())
+
+
+async def handle_proxy_token_budget_save(request: web.Request) -> web.Response:
+    """POST /api/proxy/token-budget — persist daily token cap and hot-sync to live proxy."""
+    try:
+        data = await request.json() if request.can_read_body else {}
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        return web.json_response({"success": False, "error": "Expected JSON object"}, status=400)
+    raw = data.get("token_limit") if "token_limit" in data else data.get("daily_limit")
+    if raw is None or isinstance(raw, bool):
+        return web.json_response({"success": False, "error": "Missing token_limit"}, status=400)
+    persisted_limit = get_persisted_token_budget().get("daily_limit", 480_000_000)
+    new_limit = parse_token_limit(raw, default=persisted_limit)
+    persist_daily_token_limit_file(new_limit)
+
+    proxy_status = await ProxyManager.get_status()
+    proxy_synced = False
+    if proxy_status.get("running") or proxy_status.get("health_ok"):
+        proxy_port = proxy_status.get("port", 9090)
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2.0), headers=_proxy_headers()) as session:
+                async with session.post(f"http://127.0.0.1:{proxy_port}/v1/token-budget", json={"token_limit": new_limit}) as resp:
+                    if resp.status == 200:
+                        proxy_synced = True
+        except Exception:
+            pass
+
+    updated_tb = get_persisted_token_budget()
+    return web.json_response({
+        "success": True,
+        "token_limit": new_limit,
+        "daily_limit": new_limit,
+        "proxy_synced": proxy_synced,
+        "token_budget": updated_tb,
+    })
 
 
 async def handle_proxy_logs(request: web.Request) -> web.Response:
@@ -1320,6 +1381,28 @@ async def handle_proxy_routes_test(request: web.Request) -> web.Response:
             return web.json_response({"error": "ModelRouter not initialized"}, status=500)
         chain = router.resolve_chain(model_name)
         res = chain[0] if chain else router.resolve(model_name)
+        if res is None:
+            return web.json_response({
+                "model": model_name,
+                "routing_strategy": router.routing_strategy,
+                "resolved_upstream": None,
+                "route_name": None,
+                "route_id": None,
+                "is_default": False,
+                "pattern_matched": None,
+                "exclude_pattern": None,
+                "priority": 0,
+                "strategy": "inherit",
+                "max_concurrent": 0,
+                "slot_cooldown_ms": 0,
+                "max_rpm": -1,
+                "timeout": None,
+                "fallback_upstream_url": None,
+                "has_api_key": False,
+                "matched_routes_count": 0,
+                "candidates": [],
+                "error": "No matching active route (default upstream is disabled or excluded)",
+            })
         candidates_list = [
             {
                 "route_id": c.route_id,
@@ -1480,7 +1563,15 @@ async def handle_control_panel_bundle(request: web.Request) -> web.Response:
             return f"{b / 1024:.1f} KB"
         return f"{b / (1024 * 1024):.2f} MB"
 
-    raw_log_enabled = proxy_status.get("health", {}).get("raw_logging", False) if proxy_status.get("health") else False
+    raw_logging_info = proxy_status.get("health", {}).get("raw_logging") if proxy_status.get("health") else None
+    if isinstance(raw_logging_info, dict):
+        raw_log_enabled = bool(raw_logging_info.get("enabled", False))
+        if raw_logging_info.get("file_path"):
+            logger_file = Path(raw_logging_info["file_path"])
+        if raw_logging_info.get("file_size_bytes") is not None:
+            size = int(raw_logging_info["file_size_bytes"])
+    else:
+        raw_log_enabled = bool(raw_logging_info)
     raw_log_data = {
         "enabled": raw_log_enabled,
         "proxy_alive": proxy_status.get("running", False),
@@ -1530,6 +1621,9 @@ async def handle_dashboard_bundle(request: web.Request) -> web.Response:
 
 
 def get_active_proxy_port() -> int:
+    env_port = os.environ.get("LLM_PROXY_PORT")
+    if env_port and env_port.isdigit():
+        return int(env_port)
     return getattr(ProxyManager, '_last_known_port', 9090)
 
 
@@ -1795,6 +1889,8 @@ def create_app():
     app.router.add_post("/api/proxy/start", handle_proxy_start)
     app.router.add_post("/api/proxy/stop", handle_proxy_stop)
     app.router.add_post("/api/proxy/restart", handle_proxy_restart)
+    app.router.add_get("/api/proxy/token-budget", handle_proxy_token_budget_get)
+    app.router.add_post("/api/proxy/token-budget", handle_proxy_token_budget_save)
     app.router.add_get("/api/proxy/logs", handle_proxy_logs)
     app.router.add_post("/api/proxy/clear-logs", handle_proxy_clear_logs)
     app.router.add_get("/api/proxy/routes", handle_proxy_routes_get)

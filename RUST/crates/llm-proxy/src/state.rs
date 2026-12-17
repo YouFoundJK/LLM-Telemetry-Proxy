@@ -10,7 +10,7 @@ use parking_lot::{Mutex, RwLock};
 use proxy_types::ModelMapping;
 use reqwest::Client;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -38,7 +38,55 @@ fn stderr_matches_file(opened: &Option<File>) -> bool {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn stderr_matches_file(opened: &Option<File>) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    struct ByHandleFileInfo {
+        file_attributes: u32,
+        creation_time: [u32; 2],
+        last_access_time: [u32; 2],
+        last_write_time: [u32; 2],
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+    extern "system" {
+        fn GetStdHandle(std_handle: u32) -> isize;
+        fn GetFileInformationByHandle(
+            file: isize,
+            file_information: *mut ByHandleFileInfo,
+        ) -> i32;
+    }
+    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+    let Some(f) = opened else {
+        return false;
+    };
+    let mut std_info = std::mem::MaybeUninit::<ByHandleFileInfo>::zeroed();
+    let mut file_info = std::mem::MaybeUninit::<ByHandleFileInfo>::zeroed();
+    unsafe {
+        let std_h = GetStdHandle(STD_ERROR_HANDLE);
+        if std_h == 0 || std_h == -1 {
+            return false;
+        }
+        if GetFileInformationByHandle(std_h, std_info.as_mut_ptr()) == 0 {
+            return false;
+        }
+        if GetFileInformationByHandle(f.as_raw_handle() as isize, file_info.as_mut_ptr()) == 0 {
+            return false;
+        }
+        let s = std_info.assume_init();
+        let fi = file_info.assume_init();
+        s.volume_serial_number == fi.volume_serial_number
+            && s.file_index_high == fi.file_index_high
+            && s.file_index_low == fi.file_index_low
+    }
+}
+
+#[cfg(all(not(unix), not(windows)))]
 fn stderr_matches_file(_opened: &Option<File>) -> bool {
     false
 }
@@ -75,6 +123,40 @@ impl ProxyLogger {
 
     pub fn log_path(&self) -> Option<&PathBuf> {
         self.log_path.as_ref()
+    }
+
+    pub fn clear_log_file(&self) -> Result<(), String> {
+        let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
+        let banner = format!("=== Log cleared at {ts} ===\n");
+        let mut guard = self.file.lock();
+        if let Some(ref mut f) = *guard {
+            if f.set_len(0).is_ok()
+                && f.seek(SeekFrom::Start(0)).is_ok()
+                && f.write_all(banner.as_bytes()).is_ok()
+            {
+                let _ = f.flush();
+                return Ok(());
+            }
+        }
+        // Fallback (e.g. Windows handle opened with FILE_APPEND_DATA via .append(true)):
+        // drop the append-only handle, truncate cleanly, and reopen for append.
+        *guard = None;
+        if let Some(ref p) = self.log_path {
+            {
+                let mut trunc_f = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(p)
+                    .map_err(|e| format!("Failed truncating log file: {e}"))?;
+                trunc_f
+                    .write_all(banner.as_bytes())
+                    .map_err(|e| format!("Failed writing log header: {e}"))?;
+                let _ = trunc_f.flush();
+            }
+            *guard = OpenOptions::new().create(true).append(true).open(p).ok();
+        }
+        Ok(())
     }
 }
 

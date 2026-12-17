@@ -3,7 +3,10 @@ pub mod openai;
 pub mod routes;
 pub mod telemetry;
 
-pub use budget::{format_time_remaining, BudgetStatusDto};
+pub use budget::{
+    format_time_remaining, parse_token_limit_str, parse_token_limit_value, BudgetStatusDto,
+    DEFAULT_DAILY_TOKEN_LIMIT,
+};
 pub use openai::{extract_request_meta, extract_usage_from_value, RequestMeta, UsageInfo};
 pub use routes::{
     build_upstream_url, calculate_retry_delay, is_quota_exhaustion, looks_masked, mask_api_key,

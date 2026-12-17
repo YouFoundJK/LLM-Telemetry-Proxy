@@ -51,10 +51,10 @@ const UI = (() => {
     return 'tag-other';
   }
 
-  // Timezone-safe formatting
+  // Timezone-safe formatting (preserves seconds + milliseconds for accurate live-tail bounds)
   function toLocalISOString(date) {
     const tzOffset = date.getTimezoneOffset() * 60000;
-    return new Date(date.getTime() - tzOffset).toISOString().slice(0, 16);
+    return new Date(date.getTime() - tzOffset).toISOString().slice(0, 23);
   }
 
   function formatShortTime(ts) {
@@ -817,10 +817,11 @@ const UI = (() => {
 
       optionsHtml += availableModels.map(m => {
         const isChecked = (checkAllDefault || (Array.isArray(initialSelected) && initialSelected.includes(m))) ? 'checked' : '';
+        const escM = escapeHtml(m);
         return `
-          <div class="custom-option model-option" data-model="${m}">
-            <input type="checkbox" id="chk_${m}" value="${m}" ${isChecked}>
-            <span class="tag ${getModelClass(m)}">${m}</span>
+          <div class="custom-option model-option" data-model="${escM}">
+            <input type="checkbox" id="chk_${escM}" value="${escM}" ${isChecked}>
+            <span class="tag ${getModelClass(m)}">${escM}</span>
           </div>
         `;
       }).join('');
@@ -872,6 +873,12 @@ const UI = (() => {
     }
 
     function updateModels(newAvailableModels) {
+      const currentSelected = getSelectedModels();
+      if (currentSelected.length > 0 && currentSelected.length < availableModels.length) {
+        initialSelected = currentSelected;
+      } else if (currentSelected.length === availableModels.length && availableModels.length > 0) {
+        initialSelected = null;
+      }
       availableModels = (newAvailableModels || []).filter(Boolean);
       rebuild();
     }
@@ -896,6 +903,14 @@ const UI = (() => {
     if (!calls || !calls.length) {
       if (duelTitle) duelTitle.textContent = 'Model Performance Duel';
       duelEl.innerHTML = '<div class="loading-overlay">No telemetry data available for analysis. Adjust your date filters.</div>';
+      const effTbody = document.getElementById('tokenEfficiencyTableBody');
+      if (effTbody) {
+        effTbody.innerHTML = '<tr><td colspan="6" class="loading" style="text-align:center;">No telemetry data matching current filters.</td></tr>';
+      }
+      const optReport = document.getElementById('tokenOptimizationReport');
+      if (optReport) optReport.innerHTML = '';
+      const insightsEl = document.getElementById('performanceInsightsContainer');
+      if (insightsEl) insightsEl.innerHTML = '';
       return null;
     }
 
@@ -911,8 +926,9 @@ const UI = (() => {
 
     if (sortedModels.length < 2) {
       const singleModel = sortedModels[0] || 'Unknown';
+      const escSingle = escapeHtml(singleModel);
       if (duelTitle) duelTitle.textContent = `Model Performance: ${singleModel}`;
-      duelEl.innerHTML = `<div class="loading-overlay" style="padding: 24px; text-align: center; color: var(--text-muted);">A performance duel requires at least 2 distinct active models. Currently only <b>${singleModel}</b> is active in this time filter. Select additional models in the filter to compare head-to-head.</div>`;
+      duelEl.innerHTML = `<div class="loading-overlay" style="padding: 24px; text-align: center; color: var(--text-muted);">A performance duel requires at least 2 distinct active models. Currently only <b>${escSingle}</b> is active in this time filter. Select additional models in the filter to compare head-to-head.</div>`;
     } else {
       const modelA = sortedModels[0];
       const modelB = sortedModels[1];
@@ -1678,6 +1694,10 @@ const UI = (() => {
 
     if (!calls || !calls.length) {
       tbody.innerHTML = '<tr><td colspan="10" class="loading" style="text-align:center;">No data matching current filters.</td></tr>';
+      const groupedCard = document.getElementById('groupedCostTableCard');
+      if (groupedCard) groupedCard.style.display = 'none';
+      const groupedContainer = document.getElementById('groupedCostTableContainer');
+      if (groupedContainer) groupedContainer.innerHTML = '';
       return;
     }
 
@@ -2022,9 +2042,16 @@ const UI = (() => {
         }
         const usedVal = (tb.total_used || 0) / 1_000_000;
         const usedM = usedVal >= 10 ? usedVal.toFixed(1) : (usedVal > 0 ? usedVal.toFixed(2) : '0');
-        const limitVal = (tb.daily_limit || 480_000_000) / 1_000_000;
-        const limitM = limitVal % 1 === 0 ? limitVal.toFixed(0) : limitVal.toFixed(1);
-        budgetText.textContent = `${usedM}M / ${limitM}M (${perc}%)`;
+        const rawLimit = (tb.daily_limit !== null && tb.daily_limit !== undefined && !isNaN(Number(tb.daily_limit)))
+          ? Number(tb.daily_limit)
+          : 480_000_000;
+        if (rawLimit === 0) {
+          budgetText.textContent = `${usedM}M / ∞ (Unlimited)`;
+        } else {
+          const limitVal = rawLimit / 1_000_000;
+          const limitM = limitVal % 1 === 0 ? limitVal.toFixed(0) : limitVal.toFixed(1);
+          budgetText.textContent = `${usedM}M / ${limitM}M (${perc}%)`;
+        }
 
         if (renewalText) {
           const resetSecs = (typeof tb.daily_reset_seconds === 'number' && tb.daily_reset_seconds > 0)
@@ -2060,9 +2087,16 @@ const UI = (() => {
         }
       } else {
         budgetFill.style.width = '0%';
-        const defaultLimitVal = (((status && status.token_limit) || 480_000_000) / 1_000_000);
-        const defaultLimitM = defaultLimitVal % 1 === 0 ? defaultLimitVal.toFixed(0) : defaultLimitVal.toFixed(1);
-        budgetText.textContent = isRunning ? `0 / ${defaultLimitM}M (0%)` : '—';
+        const rawDefLimit = (status && status.token_limit !== null && status.token_limit !== undefined && !isNaN(Number(status.token_limit)))
+          ? Number(status.token_limit)
+          : 480_000_000;
+        if (rawDefLimit === 0) {
+          budgetText.textContent = isRunning ? '0 / ∞' : '—';
+        } else {
+          const defaultLimitVal = rawDefLimit / 1_000_000;
+          const defaultLimitM = defaultLimitVal % 1 === 0 ? defaultLimitVal.toFixed(0) : defaultLimitVal.toFixed(1);
+          budgetText.textContent = isRunning ? `0 / ${defaultLimitM}M (0%)` : '—';
+        }
         if (renewalText) {
           renewalText.textContent = '';
           renewalText.style.display = 'none';
@@ -2097,8 +2131,16 @@ const UI = (() => {
       return;
     }
 
-    terminal.textContent = logsData.logs || 'No output recorded yet.';
-    if (autoScroll) {
+    const nextText = logsData.logs || 'No output recorded yet.';
+    if (terminal.textContent !== nextText) {
+      const prevScrollTop = terminal.scrollTop;
+      terminal.textContent = nextText;
+      if (autoScroll) {
+        terminal.scrollTop = terminal.scrollHeight;
+      } else {
+        terminal.scrollTop = prevScrollTop;
+      }
+    } else if (autoScroll) {
       terminal.scrollTop = terminal.scrollHeight;
     }
   }

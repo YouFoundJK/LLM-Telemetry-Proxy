@@ -258,3 +258,351 @@ fn test_binary_refuses_start_when_proxy_port_in_use() {
     drop(occupied_proxy);
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn test_daily_token_cap_persists_across_ui_restart_server_py_wake_and_process_reboot() {
+    let repo_root = find_repo_root();
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "llm_proxy_cap_persist_{}",
+        Uuid::new_v4().simple()
+    ));
+    fs::create_dir_all(&tmp_dir).unwrap();
+
+    let db_path = tmp_dir.join("llm_telemetry.db");
+    let pid_file = tmp_dir.join(".proxy.pid");
+    let routes_file = tmp_dir.join("model_routes.json");
+    let log_file = tmp_dir.join("proxy.log");
+    let env_file = tmp_dir.join(".env");
+    let logger_file = tmp_dir.join("payloads.jsonl");
+    let budget_file = tmp_dir.join("token_budget.json");
+
+    let proxy_port = free_port();
+    let dash_port = free_port();
+    let bin = env!("CARGO_BIN_EXE_llm-proxy");
+
+    let spawn_proxy = || {
+        std::process::Command::new(bin)
+            .args([
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &proxy_port.to_string(),
+                "--dash-host",
+                "127.0.0.1",
+                "--dash-port",
+                &dash_port.to_string(),
+                "--dash-idle-secs",
+                "2",
+            ])
+            .arg("--db")
+            .arg(&db_path)
+            .arg("--pid-file")
+            .arg(&pid_file)
+            .arg("--routes-file")
+            .arg(&routes_file)
+            .arg("--log-file")
+            .arg(&log_file)
+            .arg("--env-file")
+            .arg(&env_file)
+            .arg("--logger-file")
+            .arg(&logger_file)
+            .env("LLM_PROXY_REPO_ROOT", &repo_root)
+            .env("TELEMETRY_DB_PATH", &db_path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("Failed spawning llm-proxy binary")
+    };
+
+    struct ChildGuard(Option<std::process::Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
+    let client = Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+
+    // 1. Spawn first instance with NO --token-limit (matching systemd)
+    let mut child1 = ChildGuard(Some(spawn_proxy()));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        if client
+            .get(format!("http://127.0.0.1:{proxy_port}/health"))
+            .send()
+            .await
+            .map(|r| r.status() == 200)
+            .unwrap_or(false)
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "First llm-proxy did not become healthy");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Initial default is 480M
+    let h0: serde_json::Value = client
+        .get(format!("http://127.0.0.1:{proxy_port}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(h0["token_budget"]["daily_limit"].as_u64(), Some(480_000_000));
+
+    // 2. Wake dashboard/server.py through DashGate, then send UI Restart Gateway with 950M
+    let b1 = client
+        .get(format!("http://127.0.0.1:{dash_port}/api/control-panel/bundle"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(b1.status(), 200);
+
+    let rst: serde_json::Value = client
+        .post(format!("http://127.0.0.1:{dash_port}/api/proxy/restart"))
+        .json(&serde_json::json!({
+            "port": proxy_port,
+            "host": "127.0.0.1",
+            "token_limit": 950_000_000u64
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rst["success"].as_bool(), Some(true));
+    assert_eq!(rst["status"]["token_limit"].as_u64(), Some(950_000_000));
+
+    let disk1: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&budget_file).unwrap()).unwrap();
+    assert_eq!(disk1["daily_limit"].as_u64(), Some(950_000_000));
+
+    // 3. Let DashGate auto-kill server.py (2s idle), then wake server.py a second time
+    tokio::time::sleep(Duration::from_millis(3200)).await;
+    let b2 = client
+        .get(format!("http://127.0.0.1:{dash_port}/api/control-panel/bundle"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(b2.status(), 200);
+    let disk_after_wake: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&budget_file).unwrap()).unwrap();
+    assert_eq!(
+        disk_after_wake["daily_limit"].as_u64(),
+        Some(950_000_000),
+        "Waking dashboard/server.py must never clobber persisted daily_limit"
+    );
+
+    // 4. Update via Save & Sync endpoint (/api/proxy/token-budget) to 1.25B
+    let save_resp: serde_json::Value = client
+        .post(format!("http://127.0.0.1:{dash_port}/api/proxy/token-budget"))
+        .json(&serde_json::json!({ "token_limit": 1_250_000_000u64 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(save_resp["success"].as_bool(), Some(true));
+    assert_eq!(save_resp["token_limit"].as_u64(), Some(1_250_000_000));
+
+    // 5. Hard-kill first process and spawn a fresh llm-proxy with NO --token-limit
+    if let Some(mut c) = child1.0.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let mut child2 = ChildGuard(Some(spawn_proxy()));
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        if client
+            .get(format!("http://127.0.0.1:{proxy_port}/health"))
+            .send()
+            .await
+            .map(|r| r.status() == 200)
+            .unwrap_or(false)
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline2, "Second llm-proxy did not become healthy");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let h_reboot: serde_json::Value = client
+        .get(format!("http://127.0.0.1:{proxy_port}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        h_reboot["token_budget"]["daily_limit"].as_u64(),
+        Some(1_250_000_000),
+        "Persisted daily_limit must survive full process restart"
+    );
+
+    if let Some(mut c) = child2.0.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn test_raw_log_bundle_boolean_clear_logs_and_auth_on_custom_port() {
+    let repo_root = find_repo_root();
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "llm_proxy_adv_reg_{}",
+        Uuid::new_v4().simple()
+    ));
+    fs::create_dir_all(&tmp_dir).unwrap();
+
+    let db_path = tmp_dir.join("llm_telemetry.db");
+    let pid_file = tmp_dir.join(".proxy.pid");
+    let routes_file = tmp_dir.join("model_routes.json");
+    let log_file = tmp_dir.join("proxy.log");
+    let env_file = tmp_dir.join(".env");
+    let logger_file = tmp_dir.join("payloads.jsonl");
+    fs::write(
+        &env_file,
+        "LLM_PROXY_ACCESS_KEYS=adv_test_key_1234567890abcdef\n",
+    )
+    .unwrap();
+
+    let proxy_port = free_port();
+    let dash_port = free_port();
+    let bin = env!("CARGO_BIN_EXE_llm-proxy");
+
+    let child = std::process::Command::new(bin)
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &proxy_port.to_string(),
+            "--dash-host",
+            "127.0.0.1",
+            "--dash-port",
+            &dash_port.to_string(),
+            "--dash-idle-secs",
+            "15",
+        ])
+        .arg("--db")
+        .arg(&db_path)
+        .arg("--pid-file")
+        .arg(&pid_file)
+        .arg("--routes-file")
+        .arg(&routes_file)
+        .arg("--log-file")
+        .arg(&log_file)
+        .arg("--env-file")
+        .arg(&env_file)
+        .arg("--logger-file")
+        .arg(&logger_file)
+        .env("LLM_PROXY_REPO_ROOT", &repo_root)
+        .env("TELEMETRY_DB_PATH", &db_path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("Failed spawning llm-proxy binary");
+
+    struct Guard(std::process::Child);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _guard = Guard(child);
+
+    let client = Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        if client
+            .get(format!("http://127.0.0.1:{proxy_port}/health"))
+            .header("X-Proxy-Key", "adv_test_key_1234567890abcdef")
+            .send()
+            .await
+            .map(|r| r.status() == 200)
+            .unwrap_or(false)
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "llm-proxy did not become healthy");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 1. Control panel bundle on custom non-9090 port with auth enabled must return boolean false
+    let bundle_off: serde_json::Value = client
+        .get(format!("http://127.0.0.1:{dash_port}/api/control-panel/bundle"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bundle_off["proxy_status"]["port"].as_u64(), Some(proxy_port as u64));
+    assert_eq!(bundle_off["proxy_status"]["health_ok"].as_bool(), Some(true));
+    assert_eq!(bundle_off["raw_log_status"]["enabled"], serde_json::json!(false));
+
+    // 2. Toggle raw logging ON -> bundle must return boolean true
+    let toggled: serde_json::Value = client
+        .post(format!("http://127.0.0.1:{dash_port}/api/raw-log/toggle"))
+        .json(&serde_json::json!({ "enabled": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(toggled["enabled"], serde_json::json!(true));
+
+    let bundle_on: serde_json::Value = client
+        .get(format!("http://127.0.0.1:{dash_port}/api/control-panel/bundle"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bundle_on["raw_log_status"]["enabled"], serde_json::json!(true));
+
+    // 3. Clear proxy logs via DashGate while ProxyLogger holds log_file open
+    let clr_resp = client
+        .post(format!("http://127.0.0.1:{dash_port}/api/proxy/clear-logs"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clr_resp.status(), 200);
+    let clr_json: serde_json::Value = clr_resp.json().await.unwrap();
+    assert_eq!(clr_json["success"].as_bool(), Some(true));
+
+    // Trigger another log line via raw-log toggle OFF and verify clean log without NUL bytes
+    let _ = client
+        .post(format!("http://127.0.0.1:{dash_port}/api/raw-log/toggle"))
+        .json(&serde_json::json!({ "enabled": false }))
+        .send()
+        .await
+        .unwrap();
+    let log_bytes = fs::read(&log_file).unwrap();
+    assert!(!log_bytes.contains(&0u8), "proxy.log must not contain NUL bytes after clear");
+    let log_text = String::from_utf8_lossy(&log_bytes);
+    assert!(log_text.contains("=== Log cleared at "), "Expected cleared banner in proxy.log");
+    assert!(log_text.contains("Raw payload inspection toggled to: disabled"));
+
+    drop(_guard);
+    let _ = fs::remove_dir_all(&tmp_dir);
+}

@@ -50,7 +50,7 @@ except ImportError:
 
 DASHBOARD_DIR = REPO_ROOT / "dashboard"
 
-DEFAULT_PROXY_PORT = 9090
+DEFAULT_PROXY_PORT = int(os.environ.get("LLM_PROXY_PORT", "9090"))
 DEFAULT_UPSTREAM = "https://llm.ai.e-infra.cz/v1"
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_TOKEN_LIMIT = 480_000_000
@@ -72,6 +72,11 @@ def format_time_remaining(seconds: int) -> str:
 
 
 def get_data_dir() -> Path:
+    env_data = os.environ.get("LLM_PROXY_DATA_DIR")
+    if env_data:
+        p = Path(env_data)
+        p.mkdir(parents=True, exist_ok=True)
+        return p
     candidates = [
         REPO_ROOT / "data",
         DASHBOARD_DIR / "data",
@@ -89,6 +94,9 @@ def get_pid_file() -> Path:
 
 
 def get_log_file() -> Path:
+    env_log = os.environ.get("LLM_PROXY_LOG_FILE")
+    if env_log:
+        return Path(env_log)
     return get_data_dir() / "proxy.log"
 
 
@@ -212,7 +220,12 @@ def get_persisted_token_budget() -> Dict[str, Any]:
             with open(budget_file, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 records = [r for r in data.get("recent_usage", []) if r.get("ts", 0) >= cutoff_ts]
-                daily_limit = data.get("daily_limit", DEFAULT_TOKEN_LIMIT)
+                raw_dl = data.get("daily_limit")
+                daily_limit = (
+                    int(raw_dl)
+                    if isinstance(raw_dl, (int, float)) and not isinstance(raw_dl, bool) and raw_dl >= 0
+                    else DEFAULT_TOKEN_LIMIT
+                )
                 total_used = sum(r.get("tokens", 0) for r in records) if records else (data.get("total_used", 0) if data.get("updated_at", "") >= cutoff_iso else 0)
                 remaining = max(0, daily_limit - total_used)
                 percentage_used = round((total_used / daily_limit) * 100, 2) if daily_limit > 0 else 0.0
@@ -325,6 +338,39 @@ def get_persisted_default_upstream() -> str:
     return DEFAULT_UPSTREAM
 
 
+def persist_daily_token_limit_file(daily_limit: int) -> bool:
+    """Persist daily_limit into data/token_budget.json while preserving existing usage history."""
+    budget_file = get_data_dir() / "token_budget.json"
+    limit = max(0, int(daily_limit))
+    try:
+        data: Dict[str, Any] = {}
+        if budget_file.exists():
+            try:
+                with open(budget_file, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                data = {}
+        now_utc = datetime.now(timezone.utc)
+        total_used = int(data.get("total_used") or 0)
+        remaining = max(0, limit - total_used)
+        pct = round((total_used / limit) * 100, 2) if limit > 0 else 0.0
+        data["daily_limit"] = limit
+        data["remaining"] = remaining
+        data["percentage_used"] = pct
+        data["updated_at"] = now_utc.isoformat()
+        data.setdefault("recent_usage", [])
+        budget_file.parent.mkdir(parents=True, exist_ok=True)
+        temp_file = budget_file.with_suffix(".tmp")
+        with open(temp_file, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        temp_file.replace(budget_file)
+        return True
+    except Exception:
+        return False
+
+
 class ProxyManager:
     """Manages the lifecycle and health of the LLM Telemetry Proxy."""
 
@@ -421,12 +467,16 @@ class ProxyManager:
         port: int = DEFAULT_PROXY_PORT,
         host: str = DEFAULT_HOST,
         upstream: Optional[str] = None,
-        token_limit: int = DEFAULT_TOKEN_LIMIT,
+        token_limit: Optional[int] = None,
         db_path: Optional[Path] = None,
         max_concurrent: Optional[int] = None,
         slot_cooldown_ms: Optional[int] = None,
         retry_429_max: Optional[int] = None,
     ) -> Dict[str, Any]:
+        if token_limit is None:
+            token_limit = get_persisted_token_budget().get("daily_limit", DEFAULT_TOKEN_LIMIT)
+        else:
+            persist_daily_token_limit_file(token_limit)
         if not upstream or upstream == DEFAULT_UPSTREAM:
             persisted = get_persisted_default_upstream()
             if persisted:
@@ -607,7 +657,7 @@ class ProxyManager:
         port: int = DEFAULT_PROXY_PORT,
         host: str = DEFAULT_HOST,
         upstream: Optional[str] = None,
-        token_limit: int = DEFAULT_TOKEN_LIMIT,
+        token_limit: Optional[int] = None,
         db_path: Optional[Path] = None,
         max_concurrent: Optional[int] = None,
         slot_cooldown_ms: Optional[int] = None,

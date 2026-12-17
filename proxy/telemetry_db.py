@@ -64,17 +64,79 @@ def format_time_remaining(seconds: int) -> str:
     return "0m"
 
 
+def read_persisted_daily_limit(state_file: Optional[Path] = None) -> Optional[int]:
+    """Read persisted daily_limit from token_budget.json if present and valid."""
+    sf = Path(state_file) if state_file is not None else TOKEN_BUDGET_FILE
+    if not sf.exists():
+        return None
+    try:
+        with open(sf, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            raw = data.get("daily_limit")
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw >= 0:
+                return int(raw)
+    except Exception:
+        pass
+    return None
+
+
+def persist_daily_token_limit(daily_limit: int, state_file: Optional[Path] = None) -> bool:
+    """Persist daily_limit into token_budget.json while preserving existing usage history."""
+    sf = Path(state_file) if state_file is not None else TOKEN_BUDGET_FILE
+    limit = max(0, int(daily_limit))
+    try:
+        data: Dict[str, Any] = {}
+        if sf.exists():
+            try:
+                with open(sf, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                data = {}
+        now_utc = datetime.now(timezone.utc)
+        total_used = int(data.get("total_used") or 0)
+        remaining = max(0, limit - total_used)
+        pct = round((total_used / limit) * 100, 2) if limit > 0 else 0.0
+        data["daily_limit"] = limit
+        data["remaining"] = remaining
+        data["percentage_used"] = pct
+        data["updated_at"] = now_utc.isoformat()
+        data.setdefault("recent_usage", [])
+        sf.parent.mkdir(parents=True, exist_ok=True)
+        temp_file = sf.with_suffix(".tmp")
+        with open(temp_file, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        temp_file.replace(sf)
+        return True
+    except Exception:
+        return False
+
+
 class RollingTokenBudget:
     """Rolling 24-hour token budget with hard enforcement and persistence across restarts."""
 
-    def __init__(self, daily_limit: int, db_path: Path = None, state_file: Path = None):
-        self.daily_limit = daily_limit
+    def __init__(
+        self,
+        daily_limit: Optional[int] = None,
+        db_path: Path = None,
+        state_file: Path = None,
+        persist_on_init: Optional[bool] = None,
+    ):
         self.db_path = db_path if db_path is not None else DB_PATH
         self.state_file = state_file if state_file is not None else TOKEN_BUDGET_FILE
+        if daily_limit is None:
+            persisted = read_persisted_daily_limit(self.state_file)
+            self.daily_limit = persisted if persisted is not None else DAILY_TOKEN_LIMIT
+        else:
+            self.daily_limit = max(0, int(daily_limit))
+        if persist_on_init is None:
+            persist_on_init = daily_limit is not None
         self._usage = deque()
-        self._load_state()
+        self._load_state(save=bool(persist_on_init))
 
-    def _load_state(self):
+    def _load_state(self, save: bool = False):
         now_utc = datetime.now(timezone.utc)
         start_of_today = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
         cutoff = start_of_today.timestamp()
@@ -127,7 +189,8 @@ class RollingTokenBudget:
                 bucketed[b_ts] = bucketed.get(b_ts, 0) + cnt
             self._usage = deque(sorted(bucketed.items(), key=lambda x: x[0]))
 
-        self._save_state()
+        if save:
+            self._save_state()
 
     def _save_state(self):
         if not self.state_file:
@@ -227,7 +290,12 @@ class RollingTokenBudget:
         }
 
         self._save_state()
-        return (current_usage < self.daily_limit), status
+        return (self.daily_limit <= 0 or current_usage < self.daily_limit), status
+
+    def set_daily_limit(self, new_limit: int) -> dict:
+        self.daily_limit = max(0, int(new_limit))
+        self._save_state()
+        return self.get_status()
 
     def get_status(self) -> dict:
         now = time.time()
@@ -268,7 +336,12 @@ class RollingTokenBudget:
         }
 
 
-_token_budget = RollingTokenBudget(DAILY_TOKEN_LIMIT, db_path=DB_PATH, state_file=TOKEN_BUDGET_FILE)
+_token_budget = RollingTokenBudget(
+    daily_limit=None,
+    db_path=DB_PATH,
+    state_file=TOKEN_BUDGET_FILE,
+    persist_on_init=False,
+)
 
 
 # ── SQLite ──────────────────────────────────────────────────────────────────

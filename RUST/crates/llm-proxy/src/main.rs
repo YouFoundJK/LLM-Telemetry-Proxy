@@ -34,8 +34,8 @@ struct Cli {
     #[arg(long)]
     upstream: Option<String>,
 
-    #[arg(long, default_value_t = 480_000_000)]
-    token_limit: u64,
+    #[arg(long)]
+    token_limit: Option<u64>,
 
     #[arg(long)]
     max_concurrent: Option<usize>,
@@ -174,8 +174,11 @@ async fn main() {
         Arc::clone(&scrubber),
     ));
 
-    let budget = RollingTokenBudget::new(
-        cli.token_limit,
+    let env_tl = std::env::var("DAILY_TOKEN_LIMIT")
+        .ok()
+        .and_then(|v| proxy_types::parse_token_limit_str(&v));
+    let budget = RollingTokenBudget::from_config(
+        cli.token_limit.or(env_tl),
         Some(db_path.clone()),
         Some(token_budget_file),
     );
@@ -231,6 +234,15 @@ async fn main() {
     ));
     logger.tlog(&format!("[telemetry] DB: {}", db_path.display()));
     logger.tlog(&format!("[telemetry] PID: {}", std::process::id()));
+    let active_cap = budget.daily_limit();
+    logger.tlog(&format!(
+        "[telemetry] Daily 24h token cap: {}",
+        if active_cap == 0 {
+            "UNLIMITED (0)".to_string()
+        } else {
+            format!("{active_cap} tokens ({:.2}M)", active_cap as f64 / 1_000_000.0)
+        }
+    ));
 
     let prebound_dash = if !cli.no_dash_gate {
         let dash_addr = format!("{}:{}", cli.dash_host, cli.dash_port);

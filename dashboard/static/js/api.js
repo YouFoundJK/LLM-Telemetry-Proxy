@@ -362,6 +362,19 @@ const TelemetryAPI = (() => {
   }
 
   /**
+   * POST /api/proxy/token-budget — persist daily token cap and hot-sync to live proxy.
+   */
+  async function saveTokenBudget(params = {}) {
+    const url = `${BASE_URL}/api/proxy/token-budget`;
+    const response = await fetchWithRetry(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    });
+    return handleResponse(response);
+  }
+
+  /**
    * GET /api/proxy/logs — retrieves tail of proxy log output.
    */
   async function getProxyLogs(lines = 150, options = {}) {
@@ -542,6 +555,7 @@ const TelemetryAPI = (() => {
     startProxy,
     stopProxy,
     restartProxy,
+    saveTokenBudget,
     getProxyLogs,
     clearProxyLogs,
     getProxyRoutes,

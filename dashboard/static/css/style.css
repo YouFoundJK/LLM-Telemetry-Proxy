@@ -102,6 +102,8 @@ body {
   border: 1px solid var(--border);
   border-radius: 20px;
   padding: 4px 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .live-dot {
@@ -149,9 +151,13 @@ body {
   margin-bottom: -1px;
 }
 
-.tab-btn:hover {
+.tab-btn:hover:not(.active) {
   color: var(--text-main);
   border-bottom-color: var(--text-dim);
+}
+
+.tab-btn:focus:not(:focus-visible) {
+  outline: none;
 }
 
 .tab-btn.active {

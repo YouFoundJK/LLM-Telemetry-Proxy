@@ -261,9 +261,16 @@ const TelemetryCharts = (() => {
       maxTime = timeRange.maxTime;
     } else {
       if (!calls || calls.length <= 1) return 60;
-      const timestamps = calls.map(c => new Date(c.timestamp).getTime());
-      minTime = Math.min(...timestamps);
-      maxTime = Math.max(...timestamps);
+      minTime = Infinity;
+      maxTime = -Infinity;
+      for (let i = 0; i < calls.length; i++) {
+        const t = new Date(calls[i].timestamp).getTime();
+        if (!isNaN(t)) {
+          if (t < minTime) minTime = t;
+          if (t > maxTime) maxTime = t;
+        }
+      }
+      if (!isFinite(minTime) || !isFinite(maxTime)) return 60;
     }
     const spanMs = maxTime - minTime;
     const spanHours = spanMs / (3600 * 1000);
@@ -302,9 +309,16 @@ const TelemetryCharts = (() => {
       maxTime = timeRange.maxTime;
     } else {
       if (!calls || calls.length === 0) return [];
-      const timestamps = calls.map(c => new Date(c.timestamp).getTime());
-      minTime = Math.min(...timestamps);
-      maxTime = Math.max(...timestamps);
+      minTime = Infinity;
+      maxTime = -Infinity;
+      for (let i = 0; i < calls.length; i++) {
+        const t = new Date(calls[i].timestamp).getTime();
+        if (!isNaN(t)) {
+          if (t < minTime) minTime = t;
+          if (t > maxTime) maxTime = t;
+        }
+      }
+      if (!isFinite(minTime) || !isFinite(maxTime)) return [];
     }
 
     const buckets = [];

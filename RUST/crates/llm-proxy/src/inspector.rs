@@ -833,3 +833,47 @@ pub async fn handle_raw_log_stream(
     let stream = futures_util::StreamExt::chain(first, rest);
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keepalive"))
 }
+
+pub async fn handle_token_budget_get(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(serde_json::to_value(state.budget.get_status()).unwrap_or_else(|_| json!({})))
+}
+
+pub async fn handle_token_budget_save(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<Value>>,
+) -> (StatusCode, Json<Value>) {
+    let new_limit = body
+        .as_ref()
+        .and_then(|b| b.0.as_object())
+        .and_then(|obj| obj.get("token_limit").or_else(|| obj.get("daily_limit")))
+        .and_then(proxy_types::parse_token_limit_value);
+
+    let Some(new_limit) = new_limit else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "success": false,
+                "error": "Invalid or missing token_limit / daily_limit"
+            })),
+        );
+    };
+
+    let budget = Arc::clone(&state.budget);
+    let status = tokio::task::spawn_blocking(move || budget.set_daily_limit(new_limit))
+        .await
+        .unwrap_or_else(|_| state.budget.get_status());
+
+    state.tlog(&format!(
+        "[telemetry] [ADMIN ACTION] Daily token cap updated to {new_limit} tokens (persisted to token_budget.json)"
+    ));
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "success": true,
+            "token_limit": new_limit,
+            "daily_limit": new_limit,
+            "token_budget": status,
+        })),
+    )
+}

@@ -162,8 +162,8 @@ const App = (() => {
           State.datePickerInstance.setDate([fromDateVal, now], false);
         }
         return {
-          from: UI.toLocalISOString(fromDateVal),
-          to: UI.toLocalISOString(now)
+          from: fromDateVal.toISOString(),
+          to: now.toISOString()
         };
       }
     }
@@ -314,9 +314,9 @@ const App = (() => {
     }
 
     if (savedFilters.activeTab) {
-      switchTab(savedFilters.activeTab);
+      switchTab(savedFilters.activeTab, false);
     } else {
-      switchTab('overviewTab');
+      switchTab('overviewTab', false);
     }
   }
 
@@ -582,7 +582,9 @@ const App = (() => {
     };
     UI.renderModelTable(modelStatsData, State.currentGroupBy, filteredCalls);
 
-    UI.renderCrossCheck(data);
+    if (data.proxy_stats !== undefined) {
+      UI.renderCrossCheck(data);
+    }
 
     const statusText = document.getElementById('liveStatusText');
     if (statusText && State.liveUpdatesEnabled) {
@@ -672,7 +674,7 @@ const App = (() => {
   /**
    * Set Up Tabs Switcher (with support for programmatic switching)
    */
-  function switchTab(tabId) {
+  function switchTab(tabId, saveToStorage = true) {
     // Map legacy tab IDs to controlPanelTab if needed
     if (tabId === 'proxyTab' || tabId === 'diagnosticsTab' || tabId === 'crossCheckTab') {
       tabId = 'controlPanelTab';
@@ -695,7 +697,9 @@ const App = (() => {
     if (contentEl) contentEl.classList.add('active');
 
     State.activeTab = tabId;
-    saveFiltersToLocalStorage();
+    if (saveToStorage) {
+      saveFiltersToLocalStorage();
+    }
 
     // Only show telemetry filter controls and summary KPI cards on telemetry tabs
     const isTelemetryTab = ['overviewTab', 'tablesTab', 'analyzerTab', 'costsTab'].includes(tabId);
@@ -859,10 +863,15 @@ const App = (() => {
           State.proxyStatus = bundle.proxy_status;
           const data = bundle.proxy_status;
           const defUpstream = (bundle.routes && bundle.routes.default_route && bundle.routes.default_route.upstream_url) || data.upstream || 'https://openrouter.ai/api/v1';
+          const activeTokenLimit = resolveRawTokenLimit(
+            data.token_limit,
+            data.token_budget?.daily_limit,
+            data.health?.token_budget?.daily_limit
+          );
           State.runningProxyConfig = {
             port: data.port || 9090,
             host: data.host || '0.0.0.0',
-            token_limit: data.token_limit || 480000000,
+            token_limit: activeTokenLimit,
             upstream: defUpstream
           };
           const portInput = document.getElementById('proxyConfigPort');
@@ -871,7 +880,7 @@ const App = (() => {
           const upstreamInput = document.getElementById('proxyConfigUpstream');
           if (portInput) portInput.value = data.port || 9090;
           if (hostInput) hostInput.value = data.host || '0.0.0.0';
-          if (tokenLimitInput) tokenLimitInput.value = formatTokenLimitToMillion(data.token_limit || 480000000);
+          if (tokenLimitInput) tokenLimitInput.value = formatTokenLimitToMillion(activeTokenLimit);
           if (upstreamInput) upstreamInput.value = defUpstream;
 
           UI.renderProxyStatus(data);
@@ -887,7 +896,11 @@ const App = (() => {
         saveFiltersToLocalStorage();
         renderTelemetry(State.currentData);
       }, savedSelectedModels);
+      if (Array.isArray(savedSelectedModels) && savedSelectedModels.length > 0 && State.currentData) {
+        renderTelemetry(State.currentData);
+      }
     }
+    loadCrossCheck();
   }
 
   /**
@@ -1638,7 +1651,9 @@ const App = (() => {
       };
       
       const data = await TelemetryAPI.query(filters, { isBackground: true });
+      if (data.proxy_stats !== undefined) {
       UI.renderCrossCheck(data);
+    }
     } catch (e) {
       if (!e.isThrottled) {
         console.error('Failed to load cross check statistics', e);
@@ -1792,9 +1807,9 @@ const App = (() => {
     
     if (select) {
       if (list.length === 0) {
-        select.innerHTML = '<option value="" disabled selected>▼ No History</option>';
+        select.innerHTML = '<option value="" disabled selected>No History</option>';
       } else {
-        select.innerHTML = `<option value="" disabled selected>▼ Previous Targets (${list.length})</option>` +
+        select.innerHTML = `<option value="" disabled selected>Previous Targets (${list.length})</option>` +
           list.map(u => `<option value="${escapeHtml(u)}">${escapeHtml(u)}</option>`).join('');
       }
     }
@@ -1802,6 +1817,18 @@ const App = (() => {
     if (countEl) {
       countEl.textContent = list.length === 1 ? '1 previous target' : `${list.length} previous targets`;
     }
+  }
+
+  function resolveRawTokenLimit(...candidates) {
+    for (const cand of candidates) {
+      if (cand !== null && cand !== undefined && cand !== '') {
+        const num = Number(cand);
+        if (Number.isFinite(num) && num >= 0) {
+          return Math.round(num);
+        }
+      }
+    }
+    return 480000000;
   }
 
   function formatTokenLimitToMillion(tokenLimit) {
@@ -1843,7 +1870,7 @@ const App = (() => {
 
     const runningPort = parseInt(State.runningProxyConfig.port || 9090, 10);
     const runningHost = String(State.runningProxyConfig.host || '0.0.0.0').trim();
-    const runningTokenLimit = parseTokenLimitFromInput(State.runningProxyConfig.token_limit ?? 480000000);
+    const runningTokenLimit = resolveRawTokenLimit(State.runningProxyConfig.token_limit);
 
     return currPort !== runningPort ||
            currHost !== runningHost ||
@@ -1900,7 +1927,7 @@ const App = (() => {
     State.isControlPanelBundleLoading = true;
 
     try {
-      const port = State.runningProxyConfig ? State.runningProxyConfig.port : (parseInt(document.getElementById('proxyConfigPort')?.value || '9090', 10));
+      const port = State.runningProxyConfig ? State.runningProxyConfig.port : null;
       const linesSelect = document.getElementById('proxyLogLinesSelect');
       const lines = linesSelect ? parseInt(linesSelect.value, 10) : 150;
       const includeLogs = forceLogs || Boolean(State.proxyStatus?.running);
@@ -1918,7 +1945,11 @@ const App = (() => {
         State.proxyStatus = data;
         const activePort = data.port || 9090;
         const activeHost = data.host || '0.0.0.0';
-        const activeTokenLimit = data.token_limit || (data.token_budget && data.token_budget.daily_limit) || 480000000;
+        const activeTokenLimit = resolveRawTokenLimit(
+          data.token_limit,
+          data.token_budget?.daily_limit,
+          data.health?.token_budget?.daily_limit
+        );
         
         const routesDefUpstream = State.routesConfig?.default_route?.upstream_url;
         const activeUpstream = routesDefUpstream || data.upstream || (data.health && data.health.upstream) || (State.runningProxyConfig ? State.runningProxyConfig.upstream : 'https://openrouter.ai/api/v1');
@@ -1998,13 +2029,17 @@ const App = (() => {
     State.isProxyStatusLoading = true;
 
     try {
-      const port = State.runningProxyConfig ? State.runningProxyConfig.port : (parseInt(document.getElementById('proxyConfigPort')?.value || '9090', 10));
+      const port = State.runningProxyConfig ? State.runningProxyConfig.port : null;
       const data = await TelemetryAPI.getProxyStatus(port);
       State.proxyStatus = data;
 
       const activePort = data.port || 9090;
       const activeHost = data.host || '0.0.0.0';
-      const activeTokenLimit = data.token_limit || (data.token_budget && data.token_budget.daily_limit) || (data.health && data.health.token_budget && data.health.token_budget.daily_limit) || 480000000;
+      const activeTokenLimit = resolveRawTokenLimit(
+        data.token_limit,
+        data.token_budget?.daily_limit,
+        data.health?.token_budget?.daily_limit
+      );
       
       const routesDefUpstream = State.routesConfig?.default_route?.upstream_url;
       const activeUpstream = routesDefUpstream || data.upstream || (data.health && data.health.upstream) || (State.runningProxyConfig ? State.runningProxyConfig.upstream : 'https://openrouter.ai/api/v1');
@@ -2100,7 +2135,7 @@ const App = (() => {
       const defMaxConcInput = document.getElementById('defaultRouterMaxConcurrent');
       const upstreamInput = document.getElementById('proxyConfigUpstream');
 
-      if (defMaxConcInput && document.activeElement !== defMaxConcInput) {
+      if (defMaxConcInput && document.activeElement !== defMaxConcInput && !State.userEditingConfig) {
         defMaxConcInput.value = defRoute.max_concurrent ?? 4;
       }
       if (defRoute.upstream_url && upstreamInput && document.activeElement !== upstreamInput && !State.userEditingConfig) {
@@ -2271,7 +2306,12 @@ const App = (() => {
         }).join('');
       }
 
+      const tableWrapper = tbody.closest('.table-responsive');
+      const prevScrollTop = tableWrapper ? tableWrapper.scrollTop : 0;
       tbody.innerHTML = defaultRowHtml + customRowsHtml;
+      if (tableWrapper) {
+        tableWrapper.scrollTop = prevScrollTop;
+      }
 
       // Attach reset cooldown button listeners
       tbody.querySelectorAll('.reset-cooldown-btn').forEach(btn => {
@@ -2735,6 +2775,27 @@ const App = (() => {
         State.userEditingConfig = false;
         if (State.runningProxyConfig) {
           State.runningProxyConfig.upstream = defUpstream;
+        }
+        const tokenLimitEl = document.getElementById('proxyConfigTokenLimit');
+        if (tokenLimitEl) {
+          const desiredTokenLimit = parseTokenLimitFromInput(tokenLimitEl.value);
+          try {
+            const tbRes = await TelemetryAPI.saveTokenBudget({ token_limit: desiredTokenLimit });
+            if (tbRes && tbRes.success) {
+              if (State.runningProxyConfig) {
+                State.runningProxyConfig.token_limit = desiredTokenLimit;
+              }
+              if (State.proxyStatus) {
+                State.proxyStatus.token_limit = desiredTokenLimit;
+                if (tbRes.token_budget) {
+                  State.proxyStatus.token_budget = tbRes.token_budget;
+                }
+                UI.renderProxyStatus(State.proxyStatus);
+              }
+            }
+          } catch (tbErr) {
+            console.warn('Token budget save error:', tbErr);
+          }
         }
         renderRoutesUI();
         updateProxyConfigDirtyState();
@@ -3211,6 +3272,11 @@ const App = (() => {
     const hostInput = document.getElementById('proxyConfigHost');
     const tokenLimitInput = document.getElementById('proxyConfigTokenLimit');
     const upstreamInput = document.getElementById('proxyConfigUpstream');
+    const defMaxConcInput = document.getElementById('defaultRouterMaxConcurrent');
+    if (defMaxConcInput) {
+      defMaxConcInput.addEventListener('input', () => { State.userEditingConfig = true; });
+      defMaxConcInput.addEventListener('change', () => { State.userEditingConfig = true; });
+    }
 
     if (portInput) {
       portInput.addEventListener('input', () => { State.userEditingConfig = true; updateProxyConfigDirtyState(); });
@@ -3284,7 +3350,7 @@ const App = (() => {
               State.runningProxyConfig = {
                 port: res.status.port || port,
                 host: res.status.host || host,
-                token_limit: res.status.token_limit || tokenLimit,
+                token_limit: resolveRawTokenLimit(res.status.token_limit, tokenLimit),
                 upstream: res.status.upstream || upstream
               };
               UI.renderProxyStatus(res.status);
@@ -3370,7 +3436,7 @@ const App = (() => {
               State.runningProxyConfig = {
                 port: res.status.port || port,
                 host: res.status.host || host,
-                token_limit: res.status.token_limit || tokenLimit,
+                token_limit: resolveRawTokenLimit(res.status.token_limit, tokenLimit),
                 upstream: res.status.upstream || upstream
               };
               UI.renderProxyStatus(res.status);

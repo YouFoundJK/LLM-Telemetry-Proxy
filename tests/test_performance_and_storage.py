@@ -256,6 +256,51 @@ class TestBulkApiEndpoint(AioHTTPTestCase):
         self.assertEqual(parse_token_limit("480000000"), 480_000_000)
         self.assertEqual(parse_token_limit(None, default=480_000_000), 480_000_000)
 
+    def test_rolling_token_budget_persists_without_import_clobber(self):
+        """Importing/instantiating with daily_limit=None must preserve token_budget.json daily_limit."""
+        import json
+        import tempfile
+        from pathlib import Path
+        from proxy.telemetry_db import RollingTokenBudget
+
+        with tempfile.TemporaryDirectory() as td:
+            sf = Path(td) / "token_budget.json"
+            sf.write_text(json.dumps({"daily_limit": 950_000_000, "recent_usage": []}), encoding="utf-8")
+
+            # Simulated dashboard import / wake (persist_on_init=False, daily_limit=None)
+            wake_budget = RollingTokenBudget(daily_limit=None, db_path=Path(td) / "missing.db", state_file=sf, persist_on_init=False)
+            self.assertEqual(wake_budget.daily_limit, 950_000_000)
+            on_disk = json.loads(sf.read_text(encoding="utf-8"))
+            self.assertEqual(on_disk["daily_limit"], 950_000_000)
+
+            wake_budget.set_daily_limit(1_200_000_000)
+            reloaded = RollingTokenBudget(daily_limit=None, db_path=Path(td) / "missing.db", state_file=sf)
+            self.assertEqual(reloaded.daily_limit, 1_200_000_000)
+
+    def test_timestamp_normalization_and_case_insensitive_model_filter(self):
+        """Query timestamp normalization and model filter expansion must handle Rust +00:00 and mixed case."""
+        from dashboard.server import _normalize_iso_utc_micros, _expand_model_filter_lower
+
+        self.assertEqual(
+            _normalize_iso_utc_micros("2026-12-17T19:26:55.123Z"),
+            "2026-12-17T19:26:55.123000+00:00",
+        )
+        self.assertEqual(
+            _normalize_iso_utc_micros("2026-12-17T19:26:55Z"),
+            "2026-12-17T19:26:55.000000+00:00",
+        )
+        self.assertEqual(
+            _normalize_iso_utc_micros("2026-12-17T20:26:55+01:00"),
+            "2026-12-17T19:26:55.000000+00:00",
+        )
+
+        expanded = _expand_model_filter_lower(
+            ["deepseek"],
+            {"DeepSeek-V3": "deepseek", "gpt-4o": "gpt-4o"},
+        )
+        self.assertIn("deepseek", expanded)
+        self.assertIn("deepseek-v3", expanded)
+
 
 if __name__ == "__main__":
     unittest.main()

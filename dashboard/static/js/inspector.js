@@ -762,8 +762,12 @@
         const callSeqs = records.map(r => getCallSeq(r, State.events.indexOf(r)));
 
         if (records.length > 1) {
+          const shortTitle = title.length > 28 ? `${title.slice(0, 28)}...` : title;
+          const seqSummary = callSeqs.length <= 3
+            ? callSeqs.map(s => `#${s}`).join(', ')
+            : `#${callSeqs[0]}–#${callSeqs[callSeqs.length - 1]}`;
           options.push(
-            `<option value="${rootId}">🧵 Thread #${threadIndex++}: ${title} (${records.length} turns: #${callSeqs.join(', #')})</option>`
+            `<option value="${rootId}">🧵 Thread #${threadIndex++}: ${escapeHtml(shortTitle)} (${records.length} turns: ${seqSummary})</option>`
           );
         } else {
           singleCount++;
@@ -809,13 +813,14 @@
 
     const isInProgress = record.status === 'in_progress';
     const status = record.response?.status_code;
+    const isError = !isInProgress && Boolean(record.response?.error || (status !== null && status !== undefined && (status < 200 || status >= 300)));
 
     // Status filter
     if (State.filterStatus === 'success') {
-      if (isInProgress || status !== 200) return false;
+      if (isInProgress || isError) return false;
     }
     if (State.filterStatus === 'errors') {
-      if (isInProgress || (!status || status === 200)) return false;
+      if (!isError) return false;
     }
 
     // Search query filter
@@ -831,7 +836,7 @@
       let msgsMatch = false;
       if (record.request?.messages && Array.isArray(record.request.messages)) {
         msgsMatch = record.request.messages.some(m => {
-          const content = m.content ? String(m.content).toLowerCase() : '';
+          const content = m.content ? (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)).toLowerCase() : '';
           const role = m.role ? String(m.role).toLowerCase() : '';
           return content.includes(q) || role.includes(q);
         });

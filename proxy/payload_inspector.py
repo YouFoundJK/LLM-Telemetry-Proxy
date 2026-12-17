@@ -627,3 +627,33 @@ async def handle_raw_log_stream(request: web.StreamResponse) -> web.StreamRespon
     finally:
         _raw_subscribers.discard(q)
     return response
+
+
+async def handle_token_budget_get(request: web.Request) -> web.Response:
+    """GET /v1/token-budget or /token-budget — return current 24h token budget status."""
+    return web.json_response(_token_budget.get_status())
+
+
+async def handle_token_budget_save(request: web.Request) -> web.Response:
+    """POST /v1/token-budget or /token-budget — update and persist daily token cap."""
+    try:
+        data = await request.json() if request.can_read_body else {}
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        return web.json_response({"success": False, "error": "Expected JSON object"}, status=400)
+    raw = data.get("token_limit") if "token_limit" in data else data.get("daily_limit")
+    if isinstance(raw, bool) or raw is None:
+        return web.json_response({"success": False, "error": "Invalid or missing token_limit / daily_limit"}, status=400)
+    try:
+        new_limit = max(0, int(float(raw)))
+    except (TypeError, ValueError):
+        return web.json_response({"success": False, "error": "Invalid token_limit"}, status=400)
+    status = _token_budget.set_daily_limit(new_limit)
+    _tlog_fn(f"[telemetry] [ADMIN ACTION] Daily token cap updated to {new_limit} tokens (persisted to token_budget.json)")
+    return web.json_response({
+        "success": True,
+        "token_limit": new_limit,
+        "daily_limit": new_limit,
+        "token_budget": status,
+    })
