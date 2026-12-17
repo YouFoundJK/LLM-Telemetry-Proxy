@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 #
-# Unified Interactive & CLI Supervisor for LLM Telemetry Proxy & Dashboard
+# Unified Interactive & CLI Supervisor for Rust LLM Telemetry Proxy & On-Demand Dashboard
 #
-# Enforces strict mutual exclusion between Rust (`llm-proxy` + lazy DashGate)
-# and Legacy Python (`llm_telemetry_proxy.py` + `dashboard/server.py`),
+# Enforces strict mutual exclusion across active processes/ports,
 # auto-builds native Rust binaries when needed, and verifies port/health readiness.
 #
 set -euo pipefail
@@ -64,8 +63,8 @@ LOCK_FILE="$DATA_DIR/.start_sh.lock"
 PROXY_LOG_FILE="$DATA_DIR/proxy.log"
 DASHBOARD_LOG_FILE="$DATA_DIR/dashboard.log"
 
-RUST_DIR="$REPO_ROOT/RUST"
-RUST_BIN="${LLM_PROXY_RUST_BIN:-$RUST_DIR/target/release/llm-proxy}"
+RUST_DIR="$REPO_ROOT"
+RUST_BIN="${LLM_PROXY_RUST_BIN:-$REPO_ROOT/target/release/llm-proxy}"
 if [[ ! -x "$RUST_BIN" && -x "${RUST_BIN}.exe" ]]; then
     RUST_BIN="${RUST_BIN}.exe"
 fi
@@ -519,10 +518,6 @@ detect_current_mode() {
         else
             echo "rust-proxy-only"
         fi
-    elif (( nr == 0 && np == 1 && nd == 1 )); then
-        echo "python-suite"
-    elif (( nr == 0 && np == 1 && nd == 0 )); then
-        echo "python-proxy-only"
     elif (( nr == 0 && np == 0 && nd == 1 )); then
         echo "python-dash-only"
     elif (( nr == 0 && np == 0 && nd == 0 && ${#PY_DASH_LAZY_PIDS[@]} == 0 )); then
@@ -536,9 +531,7 @@ mode_label() {
     case "$1" in
         rust-full)         echo "Rust Proxy (:$PROXY_PORT) + Lazy Dashboard Gatekeeper (:$DASH_PORT)" ;;
         rust-proxy-only)   echo "Rust Proxy ONLY (:$PROXY_PORT, no dashboard)" ;;
-        python-suite)      echo "Python Legacy Suite (Proxy :$PROXY_PORT + Dashboard :$DASH_PORT)" ;;
-        python-proxy-only) echo "Python Legacy Proxy ONLY (:$PROXY_PORT)" ;;
-        python-dash-only)  echo "Python Standalone Dashboard ONLY (:$DASH_PORT)" ;;
+        python-dash-only)  echo "Standalone Dashboard ONLY (:$DASH_PORT)" ;;
         stopped)           echo "Stopped" ;;
         *)                 echo "Mixed / Conflicting Processes" ;;
     esac
@@ -800,7 +793,7 @@ ensure_clean_for_target() {
     local allow_replace="${2:-false}"
     local interactive="${3:-false}"
     local need_dash=true
-    if [[ "$target_mode" == "rust-proxy-only" || "$target_mode" == "python-proxy-only" ]]; then
+    if [[ "$target_mode" == "rust-proxy-only" ]]; then
         need_dash=false
     fi
 
@@ -986,15 +979,10 @@ start_rust_engine() {
     info "Log: $PROXY_LOG_FILE"
 }
 
-start_python_engine() {
-    local py_mode="${1:-suite}" # suite | proxy-only | dash-only
-    local allow_replace="${2:-false}"
-    local interactive="${3:-false}"
-    local target_mode="python-suite"
-    case "$py_mode" in
-        proxy-only) target_mode="python-proxy-only" ;;
-        dash-only)  target_mode="python-dash-only" ;;
-    esac
+start_dashboard_standalone() {
+    local allow_replace="${1:-false}"
+    local interactive="${2:-false}"
+    local target_mode="python-dash-only"
 
     local guard_rc=0
     ensure_clean_for_target "$target_mode" "$allow_replace" "$interactive" || guard_rc=$?
@@ -1005,28 +993,39 @@ start_python_engine() {
     fi
 
     mkdir -p "$DATA_DIR"
-    export PYTHON="$PYTHON_BIN"
-    case "$py_mode" in
-        suite)
-            bash "$REPO_ROOT/dashboard/dashboard.sh" start "$DASH_PORT" --with-proxy
-            ;;
-        proxy-only)
-            bash "$REPO_ROOT/dashboard/dashboard.sh" proxy start "$PROXY_PORT"
-            ;;
-        dash-only)
-            bash "$REPO_ROOT/dashboard/dashboard.sh" start "$DASH_PORT"
-            ;;
-    esac
+    info "Starting standalone dashboard (:$DASH_PORT)..."
+    (
+        cd "$REPO_ROOT/dashboard"
+        nohup "$PYTHON_BIN" "$REPO_ROOT/dashboard/server.py" --port "$DASH_PORT" >> "$DASHBOARD_LOG_FILE" 2>&1 &
+        echo "$!" > "$DASHBOARD_PID_FILE"
+        echo "$DASH_PORT" > "$DASHBOARD_PORT_FILE"
+    )
+    local new_pid
+    new_pid=$(tr -d '[:space:]' < "$DASHBOARD_PID_FILE" 2>/dev/null || true)
 
-    refresh_runtime_state
-    local post_mode
-    post_mode=$(detect_current_mode)
-    if [[ "$post_mode" == "stopped" ]]; then
-        err "Python service failed to start."
+    local i=0 ready=false
+    while (( i < 20 )); do
+        if ! is_pid_alive "$new_pid"; then
+            break
+        fi
+        if is_port_bound "$DASH_PORT"; then
+            ready=true
+            break
+        fi
+        sleep 0.25
+        i=$((i + 1))
+    done
+
+    if [[ "$ready" != true ]] || ! is_pid_alive "$new_pid"; then
+        err "Standalone dashboard failed to become ready. Recent log ($DASHBOARD_LOG_FILE):"
+        tail -n 20 "$DASHBOARD_LOG_FILE" 2>/dev/null || true
+        rm -f "$DASHBOARD_PID_FILE" "$DASHBOARD_PORT_FILE"
         return 1
     fi
+
     echo "$target_mode" > "$ACTIVE_ENGINE_FILE"
-    ok "Started $(mode_label "$target_mode")"
+    ok "Standalone Dashboard running (PID $new_pid, RSS $(get_proc_rss_mb "$new_pid")) on http://localhost:$DASH_PORT"
+    info "Log: $DASHBOARD_LOG_FILE"
 }
 
 # ── Status, Audit & Logs ─────────────────────────────────────────────────────
@@ -1093,6 +1092,16 @@ print_status() {
         print_active_processes
     fi
 
+    if [[ -f "/etc/systemd/system/llm-proxy-rust.service" ]] && grep -q "/RUST/target/release/llm-proxy" "/etc/systemd/system/llm-proxy-rust.service" 2>/dev/null; then
+        warn "Systemd unit /etc/systemd/system/llm-proxy-rust.service still references old RUST/target path."
+        warn "Update it with: sudo cp deploy/llm-proxy-rust.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl restart llm-proxy-rust"
+    fi
+
+    if [[ -d "$REPO_ROOT/RUST" ]]; then
+        warn "Legacy directory '$REPO_ROOT/RUST' still exists on disk (e.g. untracked build artifacts)."
+        warn "Reclaim disk space with: rm -rf \"$REPO_ROOT/RUST\""
+    fi
+
     if [[ "$detailed" == true ]]; then
         printf "\n%s--- /health Probe ---%s\n" "$C_BOLD" "$C_RESET"
         local hj
@@ -1135,6 +1144,31 @@ view_logs() {
     fi
 }
 
+run_test_suite() {
+    local target="${1:-all}"
+    case "$target" in
+        rust)
+            ensure_rust_toolchain false || return 1
+            info "Running Rust workspace test suite (release)..."
+            (cd "$REPO_ROOT" && cargo test --workspace --release)
+            ok "Rust workspace test suite passed."
+            ;;
+        python|dashboard)
+            info "Running Dashboard & DB compaction test suite..."
+            (cd "$REPO_ROOT" && "$PYTHON_BIN" -m unittest discover -s tests -p "test_*.py")
+            ok "Dashboard & DB compaction test suite passed."
+            ;;
+        all)
+            run_test_suite rust || return 1
+            run_test_suite python || return 1
+            ;;
+        *)
+            err "Usage: ./start.sh test [rust|python|all]"
+            return 1
+            ;;
+    esac
+}
+
 # ── Interactive CLI Menu ─────────────────────────────────────────────────────
 
 run_interactive_menu() {
@@ -1144,11 +1178,11 @@ run_interactive_menu() {
         echo "  [1] Start Rust Proxy (:$PROXY_PORT) + Lazy On-Demand Dashboard (:$DASH_PORT)  [Recommended]"
         echo "  [2] Start Rust Proxy ONLY (:$PROXY_PORT, no dashboard)"
         echo "  [3] Force Rebuild Rust Binary (-C target-cpu=native)"
-        echo "  [4] Start Python Legacy Suite (Proxy :$PROXY_PORT + Dashboard :$DASH_PORT)"
-        echo "  [5] Start Python Proxy ONLY (:$PROXY_PORT)"
-        echo "  [6] Stop ALL Running Services"
-        echo "  [7] Full Health, Port & Memory Audit"
-        echo "  [8] View Recent Logs (proxy / dashboard)"
+        echo "  [4] Start Standalone Dashboard ONLY (:$DASH_PORT)"
+        echo "  [5] Stop ALL Running Services"
+        echo "  [6] Full Health, Port & Memory Audit"
+        echo "  [7] View Recent Logs (proxy / dashboard)"
+        echo "  [8] Run Verification Test Suite (Rust + Dashboard)"
         echo "  [0] Exit"
         echo ""
         local choice=""
@@ -1186,15 +1220,10 @@ run_interactive_menu() {
                 ;;
             4)
                 acquire_lock
-                start_python_engine suite false true
+                start_dashboard_standalone false true
                 return $?
                 ;;
             5)
-                acquire_lock
-                start_python_engine proxy-only false true
-                return $?
-                ;;
-            6)
                 acquire_lock
                 refresh_runtime_state
                 if [[ "$SYSTEMD_ACTIVE" == true ]]; then
@@ -1204,10 +1233,10 @@ run_interactive_menu() {
                 fi
                 return $?
                 ;;
-            7)
+            6)
                 print_status true
                 ;;
-            8)
+            7)
                 local log_pick=""
                 read -r -p "Which log? [1] proxy.log (default)  [2] dashboard.log: " log_pick || true
                 if [[ "$log_pick" == "2" ]]; then
@@ -1215,6 +1244,9 @@ run_interactive_menu() {
                 else
                     view_logs proxy 60
                 fi
+                ;;
+            8)
+                run_test_suite all
                 ;;
             0|q|Q|exit)
                 return 0
@@ -1236,23 +1268,24 @@ Interactive:
   ./start.sh                    Open interactive Control Center (in TTY) or show status
   ./start.sh menu               Force interactive Control Center
 
-Unified Control:
-  ./start.sh status             Show unified Rust/Python/Port/Memory status
-  ./start.sh health             Detailed status + live /health probe + recent logs
-  ./start.sh stop [--systemd]   Stop ALL active project services (Rust & Python)
+Primary Control:
+  ./start.sh start [--replace] [--no-dash] [--idle-secs N]
+                                Build (if needed) & start Rust Proxy (:$PROXY_PORT) + Lazy Dashboard (:$DASH_PORT)
+  ./start.sh stop [--systemd]   Stop ALL active project services
   ./start.sh restart            Restart currently active engine (auto-rebuilds Rust if needed)
-  ./start.sh switch <target>    Atomically switch to: rust | rust-no-dash | python | python-proxy
+  ./start.sh status             Show unified Process/Port/Memory status
+  ./start.sh health             Detailed status + live /health probe + recent logs
+  ./start.sh build [rust] [--force] [--bench]
+                                Build Rust release binary (-C target-cpu=native)
+  ./start.sh switch <target>    Atomically switch to: rust | rust-no-dash | dashboard
   ./start.sh url                Print active dashboard URL & mode
   ./start.sh logs [proxy|dashboard] [lines|-f]
+  ./start.sh test [rust|python|all]
+                                Run Rust workspace & Dashboard verification tests
 
-Engine Subcommands:
-  ./start.sh rust   {status|start|stop|restart|build} [--replace] [--no-dash] [--idle-secs N] [--bench]
-  ./start.sh python {status|start|stop|restart|build} [--replace] [--proxy-only] [--dash-only]
-  ./start.sh build  [rust|python] [--force] [--bench]
-
-Legacy Compatibility (conflict-guarded):
-  ./start.sh start [port] [--with-proxy]
-  ./start.sh proxy {start|stop|restart|status|logs}
+Subcommands:
+  ./start.sh rust      {status|start|stop|restart|build} [--replace] [--no-dash] [--idle-secs N] [--bench]
+  ./start.sh dashboard {status|start|stop|restart} [--replace]
 EOF
 }
 
@@ -1267,6 +1300,7 @@ handle_rust_cmd() {
         case "$1" in
             --replace) replace=true ;;
             --no-dash|--no-dash-gate) no_dash=true ;;
+            --with-proxy) ;;
             --force) force=true ;;
             --bench) bench=true ;;
             --idle-secs)
@@ -1312,21 +1346,18 @@ handle_rust_cmd() {
     esac
 }
 
-handle_python_cmd() {
+handle_dashboard_cmd() {
     local sub="status"
     if [[ $# -gt 0 && "${1:-}" != -* ]]; then
         sub="$1"
         shift
     fi
-    local replace=false py_mode="suite"
+    local replace=false
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --replace) replace=true ;;
-            --proxy-only) py_mode="proxy-only" ;;
-            --dash-only) py_mode="dash-only" ;;
-            --with-proxy) py_mode="suite" ;;
             *)
-                err "Unknown python option: $1"
+                err "Unknown dashboard option: $1"
                 exit 1
                 ;;
         esac
@@ -1337,13 +1368,9 @@ handle_python_cmd() {
         status)
             print_status false
             ;;
-        build)
-            acquire_lock
-            bash "$REPO_ROOT/dashboard/dashboard.sh" build
-            ;;
         start)
             acquire_lock
-            start_python_engine "$py_mode" "$replace" false
+            start_dashboard_standalone "$replace" false
             ;;
         stop)
             acquire_lock
@@ -1351,10 +1378,10 @@ handle_python_cmd() {
             ;;
         restart)
             acquire_lock
-            start_python_engine "$py_mode" true false
+            start_dashboard_standalone true false
             ;;
         *)
-            err "Unknown python subcommand: $sub"
+            err "Unknown dashboard subcommand: $sub"
             exit 1
             ;;
     esac
@@ -1391,30 +1418,35 @@ main() {
             if (( ${#RUST_PIDS[@]} > 0 )) && [[ "$RUST_HAS_DASH_GATE" == true ]]; then
                 echo "http://localhost:$DASH_PORT (Rust Lazy On-Demand Gatekeeper)"
             elif (( ${#PY_DASH_STANDALONE_PIDS[@]} > 0 )); then
-                echo "http://localhost:$DASH_PORT (Python Standalone)"
+                echo "http://localhost:$DASH_PORT (Standalone Dashboard)"
             else
-                echo "Dashboard not active. Start with: ./start.sh rust start"
+                echo "Dashboard not active. Start with: ./start.sh start"
                 return 1
             fi
             ;;
         logs)
             view_logs "${1:-proxy}" "${2:-60}"
             ;;
+        test)
+            run_test_suite "${1:-all}"
+            ;;
+        start)
+            handle_rust_cmd start "$@"
+            ;;
         rust)
             handle_rust_cmd "$@"
             ;;
-        python)
-            handle_python_cmd "$@"
+        dashboard)
+            handle_dashboard_cmd "$@"
             ;;
         switch)
             local target="${1:-}"
-            [[ -z "$target" ]] && { err "Usage: ./start.sh switch <rust|rust-no-dash|python|python-proxy>"; exit 1; }
+            [[ -z "$target" ]] && { err "Usage: ./start.sh switch <rust|rust-no-dash|dashboard>"; exit 1; }
             acquire_lock
             case "$target" in
                 rust)         start_rust_engine true true false ;;
                 rust-no-dash) start_rust_engine false true false ;;
-                python)       start_python_engine suite true false ;;
-                python-proxy) start_python_engine proxy-only true false ;;
+                dashboard)    start_dashboard_standalone true false ;;
                 *) err "Unknown switch target: $target"; exit 1 ;;
             esac
             ;;
@@ -1434,73 +1466,41 @@ main() {
             case "$cur" in
                 rust-full)         start_rust_engine true true false ;;
                 rust-proxy-only)   start_rust_engine false true false ;;
-                python-suite)      start_python_engine suite true false ;;
-                python-proxy-only) start_python_engine proxy-only true false ;;
-                python-dash-only)  start_python_engine dash-only true false ;;
+                python-dash-only)  start_dashboard_standalone true false ;;
                 stopped)
                     warn "Nothing is currently running. Starting default Rust Proxy + Lazy Dashboard..."
                     start_rust_engine true false false
                     ;;
                 *)
-                    err "Conflicting processes active; run './start.sh stop' or './start.sh switch <rust|python>'."
+                    err "Conflicting processes active; run './start.sh stop' or './start.sh switch rust'."
                     exit 1
                     ;;
             esac
             ;;
         build)
             acquire_lock
-            local b_target="rust" force=false bench=false
-            if [[ $# -gt 0 && "${1:-}" != -* ]]; then
-                b_target="$1"
+            local force=false bench=false
+            if [[ $# -gt 0 && "${1:-}" == "rust" ]]; then
                 shift
             fi
             for a in "$@"; do
                 case "$a" in
                     --force) force=true ;;
                     --bench) bench=true ;;
+                    *) err "Unknown build option: $a"; exit 1 ;;
                 esac
             done
-            case "$b_target" in
-                rust)   build_rust_binary "$force" "$bench" false ;;
-                python) bash "$REPO_ROOT/dashboard/dashboard.sh" build ;;
-                *) err "Unknown build target: $b_target"; exit 1 ;;
-            esac
-            ;;
-        # Legacy dashboard.sh compatibility — strictly conflict-guarded!
-        start)
-            acquire_lock
-            local has_with_proxy=false
-            for a in "$@"; do
-                [[ "$a" == "--with-proxy" ]] && has_with_proxy=true
-            done
-            if [[ "$has_with_proxy" == true ]]; then
-                start_python_engine suite false false
-            else
-                start_python_engine dash-only false false
-            fi
+            build_rust_binary "$force" "$bench" false
             ;;
         proxy)
             local psub="${1:-status}"
             shift || true
             case "$psub" in
-                start)
-                    acquire_lock
-                    start_python_engine proxy-only false false
-                    ;;
-                stop)
-                    acquire_lock
-                    stop_all_services false
-                    ;;
-                restart)
-                    acquire_lock
-                    start_python_engine proxy-only true false
-                    ;;
-                status)
-                    print_status false
-                    ;;
-                logs)
-                    view_logs proxy "${1:-60}"
-                    ;;
+                start)   handle_rust_cmd start --no-dash "$@" ;;
+                stop)    handle_rust_cmd stop "$@" ;;
+                restart) handle_rust_cmd restart --no-dash "$@" ;;
+                status)  print_status false ;;
+                logs)    view_logs proxy "${1:-60}" ;;
                 *)
                     err "Unknown proxy subcommand: $psub"
                     exit 1

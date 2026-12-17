@@ -30,7 +30,28 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Run live A/B comparison between Python proxy and Rust llm-proxy against mock-upstream
+    /// Run a soak benchmark on Rust llm-proxy against mock-upstream (memory leak OLS, latency, DB audit)
+    Soak {
+        #[arg(long, default_value_t = 1800)]
+        duration: u64,
+
+        #[arg(long, default_value_t = 120)]
+        warmup: u64,
+
+        #[arg(long, default_value_t = 12)]
+        concurrency: usize,
+
+        #[arg(long, default_value_t = 0.08)]
+        fault_rate: f64,
+
+        #[arg(long, default_value = "target/bench_results")]
+        output_dir: PathBuf,
+
+        #[arg(long)]
+        rust_bin: Option<PathBuf>,
+    },
+
+    /// Run live A/B comparison between two proxy binaries against mock-upstream
     CompareLive {
         #[arg(long, default_value_t = 1800)]
         duration: u64,
@@ -48,10 +69,10 @@ enum Commands {
         output_dir: PathBuf,
 
         #[arg(long)]
-        python_exe: Option<String>,
+        baseline_bin: PathBuf,
 
         #[arg(long)]
-        rust_bin: Option<PathBuf>,
+        candidate_bin: Option<PathBuf>,
     },
 
     /// Record process memory/CPU/handle samples for an existing PID to CSV
@@ -96,14 +117,24 @@ struct TargetRunOutput {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
+        Commands::Soak {
+            duration,
+            warmup,
+            concurrency,
+            fault_rate,
+            output_dir,
+            rust_bin,
+        } => {
+            run_soak(duration, warmup, concurrency, fault_rate, output_dir, rust_bin).await?;
+        }
         Commands::CompareLive {
             duration,
             warmup,
             concurrency,
             fault_rate,
             output_dir,
-            python_exe,
-            rust_bin,
+            baseline_bin,
+            candidate_bin,
         } => {
             run_compare_live(
                 duration,
@@ -111,8 +142,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 concurrency,
                 fault_rate,
                 output_dir,
-                python_exe,
-                rust_bin,
+                baseline_bin,
+                candidate_bin,
             )
             .await?;
         }
@@ -131,13 +162,49 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-async fn run_compare_live(
+#[allow(clippy::too_many_arguments)]
+async fn run_proxy_binary(
+    bin_path: &Path,
+    mock_base_url: &str,
+    duration: u64,
+    warmup: u64,
+    concurrency: usize,
+    seed: u64,
+    label: &str,
+) -> Result<TargetRunOutput, Box<dyn std::error::Error>> {
+    let run_dir = std::env::temp_dir().join(format!("bench_{}_{}", label.to_lowercase(), uuid::Uuid::new_v4()));
+    let db_path = setup_isolated_env(&run_dir, mock_base_url)?;
+    let port = pick_free_port()?;
+    let log_file = File::create(run_dir.join("proxy.log"))?;
+    let log_err = log_file.try_clone()?;
+
+    println!("[bench-harness] Launching {label} ({}) on port {port}...", bin_path.display());
+    let mut cmd = Command::new(bin_path);
+    cmd.arg("--no-dash-gate")
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--host")
+        .arg("127.0.0.1")
+        .arg("--db")
+        .arg(&db_path)
+        .arg("--pid-file")
+        .arg(run_dir.join(".proxy.pid"))
+        .env("LLM_PROXY_REPO_ROOT", &run_dir)
+        .env("TELEMETRY_DB_PATH", &db_path)
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_err));
+
+    let out = execute_target_run(cmd, port, &db_path, duration, warmup, concurrency, seed, label).await;
+    let _ = fs::remove_dir_all(&run_dir);
+    out
+}
+
+async fn run_soak(
     duration: u64,
     warmup: u64,
     concurrency: usize,
     fault_rate: f64,
     output_dir: PathBuf,
-    python_exe: Option<String>,
     rust_bin: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(&output_dir)?;
@@ -155,90 +222,12 @@ async fn run_compare_live(
     );
 
     let repo_root = find_repo_root();
-    let py_exe = python_exe.unwrap_or_else(|| {
-        if cfg!(windows) {
-            "python".to_string()
-        } else {
-            "python3".to_string()
-        }
-    });
     let rust_exe = rust_bin.unwrap_or_else(|| find_rust_bin(&repo_root));
-
     let seed = 0xDEAD_BEEF_CAFE_BABEu64;
 
-    // 1. Run Python proxy
-    let py_dir = std::env::temp_dir().join(format!("bench_py_{}", uuid::Uuid::new_v4()));
-    let py_db = setup_isolated_env(&py_dir, &mock.base_url())?;
-    let py_port = pick_free_port()?;
-    let py_script = repo_root.join("proxy").join("llm_telemetry_proxy.py");
-    let py_log = File::create(py_dir.join("proxy.log"))?;
-    let py_log_err = py_log.try_clone()?;
-
-    println!("[bench-harness] Launching Python proxy on port {py_port}...");
-    let mut py_cmd = Command::new(&py_exe);
-    py_cmd
-        .arg(&py_script)
-        .arg("--port")
-        .arg(py_port.to_string())
-        .arg("--host")
-        .arg("127.0.0.1")
-        .arg("--db")
-        .arg(&py_db)
-        .arg("--pid-file")
-        .arg(py_dir.join(".proxy.pid"))
-        .current_dir(&repo_root)
-        .env("PYTHONPATH", &repo_root)
-        .env("USE_NATIVE_BINARY", "0")
-        .env("USE_NATIVE_MODULES", "0")
-        .env("LLM_PROXY_REPO_ROOT", &py_dir)
-        .env("TELEMETRY_DB_PATH", &py_db)
-        .stdout(Stdio::from(py_log))
-        .stderr(Stdio::from(py_log_err));
-
-    let py_run = execute_target_run(
-        py_cmd,
-        py_port,
-        &py_db,
-        duration,
-        warmup,
-        concurrency,
-        seed,
-        "Python",
-    )
-    .await?;
-    write_samples_csv(&output_dir.join("python_samples.csv"), &py_run.samples)?;
-
-    // Reset mock stats before Rust run
-    mock.reset_stats();
-
-    // 2. Run Rust proxy
-    let rs_dir = std::env::temp_dir().join(format!("bench_rs_{}", uuid::Uuid::new_v4()));
-    let rs_db = setup_isolated_env(&rs_dir, &mock.base_url())?;
-    let rs_port = pick_free_port()?;
-    let rs_log = File::create(rs_dir.join("proxy.log"))?;
-    let rs_log_err = rs_log.try_clone()?;
-
-    println!("[bench-harness] Launching Rust llm-proxy ({}) on port {rs_port}...", rust_exe.display());
-    let mut rs_cmd = Command::new(&rust_exe);
-    rs_cmd
-        .arg("--no-dash-gate")
-        .arg("--port")
-        .arg(rs_port.to_string())
-        .arg("--host")
-        .arg("127.0.0.1")
-        .arg("--db")
-        .arg(&rs_db)
-        .arg("--pid-file")
-        .arg(rs_dir.join(".proxy.pid"))
-        .env("LLM_PROXY_REPO_ROOT", &rs_dir)
-        .env("TELEMETRY_DB_PATH", &rs_db)
-        .stdout(Stdio::from(rs_log))
-        .stderr(Stdio::from(rs_log_err));
-
-    let rs_run = execute_target_run(
-        rs_cmd,
-        rs_port,
-        &rs_db,
+    let rs_run = run_proxy_binary(
+        &rust_exe,
+        &mock.base_url(),
         duration,
         warmup,
         concurrency,
@@ -250,7 +239,74 @@ async fn run_compare_live(
 
     mock.shutdown();
 
-    let report = build_comparison_report(&py_run, &rs_run, duration, warmup, concurrency, fault_rate);
+    let report = build_soak_report(&rs_run, duration, warmup, concurrency, fault_rate);
+    let report_path = output_dir.join("soak_report.md");
+    fs::write(&report_path, &report)?;
+
+    println!("\n{report}");
+    println!(
+        "[bench-harness] Artifacts written to {}",
+        output_dir.display()
+    );
+    Ok(())
+}
+
+async fn run_compare_live(
+    duration: u64,
+    warmup: u64,
+    concurrency: usize,
+    fault_rate: f64,
+    output_dir: PathBuf,
+    baseline_bin: PathBuf,
+    candidate_bin: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    fs::create_dir_all(&output_dir)?;
+
+    let mock = spawn_mock_upstream(MockConfig {
+        port: 0,
+        fault_rate,
+        ..Default::default()
+    })
+    .await?;
+    println!(
+        "[bench-harness] mock-upstream listening at {} (fault_rate={:.3})",
+        mock.base_url(),
+        fault_rate
+    );
+
+    let repo_root = find_repo_root();
+    let cand_exe = candidate_bin.unwrap_or_else(|| find_rust_bin(&repo_root));
+    let seed = 0xDEAD_BEEF_CAFE_BABEu64;
+
+    let base_run = run_proxy_binary(
+        &baseline_bin,
+        &mock.base_url(),
+        duration,
+        warmup,
+        concurrency,
+        seed,
+        "Baseline",
+    )
+    .await?;
+    write_samples_csv(&output_dir.join("baseline_samples.csv"), &base_run.samples)?;
+
+    mock.reset_stats();
+
+    let cand_run = run_proxy_binary(
+        &cand_exe,
+        &mock.base_url(),
+        duration,
+        warmup,
+        concurrency,
+        seed,
+        "Candidate",
+    )
+    .await?;
+    write_samples_csv(&output_dir.join("candidate_samples.csv"), &cand_run.samples)?;
+
+    mock.shutdown();
+
+    let report = build_comparison_report(&base_run, &cand_run, duration, warmup, concurrency, fault_rate);
     let report_path = output_dir.join("comparison_report.md");
     fs::write(&report_path, &report)?;
 
@@ -259,9 +315,6 @@ async fn run_compare_live(
         "[bench-harness] Artifacts written to {}",
         output_dir.display()
     );
-
-    let _ = fs::remove_dir_all(&py_dir);
-    let _ = fs::remove_dir_all(&rs_dir);
     Ok(())
 }
 
@@ -498,6 +551,89 @@ fn audit_sqlite_db(db_path: &Path) -> DbAudit {
     }
 }
 
+fn build_soak_report(
+    rs: &TargetRunOutput,
+    duration: u64,
+    warmup: u64,
+    concurrency: usize,
+    fault_rate: f64,
+) -> String {
+    let meas: Vec<&ProcessSample> = rs
+        .samples
+        .iter()
+        .filter(|s| s.elapsed_s >= warmup as f64)
+        .collect();
+
+    let xs: Vec<f64> = meas.iter().map(|s| s.elapsed_s).collect();
+    let ys: Vec<f64> = meas.iter().map(|s| s.private_mb).collect();
+    let ols = ols_regression(&xs, &ys);
+    let h_delta = handle_delta(&meas);
+    let total_reqs = rs.workload.warmup_requests + rs.workload.measurement.total_requests;
+    let cpu_per_1k = cpu_ms_per_1k(&rs.samples, total_reqs);
+    let oh = quantiles(&rs.workload.measurement.ttfb_overhead_ms);
+    let rss_peak = meas.iter().map(|s| s.rss_mb).fold(0.0_f64, f64::max);
+
+    format!(
+        "# Rust `llm-proxy` Soak Benchmark Report\n\n\
+        - **Duration**: {duration}s (warmup {warmup}s)\n\
+        - **Concurrency**: {concurrency}\n\
+        - **Mock Fault Rate**: {fault_rate:.3}\n\n\
+        ## Memory & Resource Usage (Measurement Window)\n\n\
+        | Metric | Rust `llm-proxy` |\n\
+        | --- | ---: |\n\
+        | Peak RSS (MB) | {rss_peak:.2} |\n\
+        | PrivateBytes OLS Slope (MB/hr) | {slope:.4} |\n\
+        | Slope 95% CI (MB/hr) | [{ci_lo:.4}, {ci_hi:.4}] |\n\
+        | Slope p-value ($R^2$) | {p:.4e} ({r2:.3}) |\n\
+        | Handle Delta | {h_delta} |\n\
+        | CPU ms / 1k reqs | {cpu_per_1k:.2} |\n\n\
+        ## Proxy-Added TTFB Overhead (ms)\n\n\
+        | Quantile | Rust `llm-proxy` |\n\
+        | --- | ---: |\n\
+        | min | {min:.2} |\n\
+        | p50 | {p50:.2} |\n\
+        | p90 | {p90:.2} |\n\
+        | p95 | {p95:.2} |\n\
+        | p99 | {p99:.2} |\n\
+        | p99.9 | {p999:.2} |\n\
+        | max | {max:.2} |\n\
+        | mean | {mean:.2} |\n\n\
+        ## Workload & SQLite DB Integrity Audit\n\n\
+        | Metric | Rust `llm-proxy` |\n\
+        | --- | ---: |\n\
+        | Total Requests (Warmup + Meas) | {total_reqs} |\n\
+        | Measurement 2xx Completed | {ok} |\n\
+        | Measurement Failed | {fail} |\n\
+        | DB `api_calls` rows | {api} |\n\
+        | DB `proxy_calls` rows | {proxy} |\n\
+        | DB `absorbed_429` sum | {c429} |\n\
+        | DB `input_tokens` sum | {in_tok} |\n\
+        | DB `output_tokens` sum | {out_tok} |\n\
+        | DB Audit Error | {err} |\n",
+        slope = ols.slope_per_hour,
+        ci_lo = ols.ci95_low,
+        ci_hi = ols.ci95_high,
+        p = ols.p_value,
+        r2 = ols.r2,
+        min = oh.min,
+        p50 = oh.p50,
+        p90 = oh.p90,
+        p95 = oh.p95,
+        p99 = oh.p99,
+        p999 = oh.p999,
+        max = oh.max,
+        mean = oh.mean,
+        ok = rs.workload.measurement.completed_ok,
+        fail = rs.workload.measurement.failed_requests,
+        api = rs.db_audit.api_calls_count,
+        proxy = rs.db_audit.proxy_calls_count,
+        c429 = rs.db_audit.absorbed_429_sum,
+        in_tok = rs.db_audit.input_tokens_sum,
+        out_tok = rs.db_audit.output_tokens_sum,
+        err = rs.db_audit.error.as_deref().unwrap_or("none"),
+    )
+}
+
 fn build_comparison_report(
     py: &TargetRunOutput,
     rs: &TargetRunOutput,
@@ -550,7 +686,7 @@ fn build_comparison_report(
         - **Concurrency**: {concurrency}\n\
         - **Mock Fault Rate**: {fault_rate:.3}\n\n\
         ## Memory & Resource Usage (Measurement Window)\n\n\
-        | Metric | Python Proxy | Rust `llm-proxy` |\n\
+        | Metric | Baseline | Candidate |\n\
         | --- | ---: | ---: |\n\
         | Peak RSS (MB) | {py_rss_peak:.2} | {rs_rss_peak:.2} |\n\
         | PrivateBytes OLS Slope (MB/hr) | {py_slope:.4} | {rs_slope:.4} |\n\
@@ -559,7 +695,7 @@ fn build_comparison_report(
         | Handle Delta | {py_handle_delta} | {rs_handle_delta} |\n\
         | CPU ms / 1k reqs | {py_cpu_per_1k:.2} | {rs_cpu_per_1k:.2} |\n\n\
         ## Proxy-Added TTFB Overhead (ms)\n\n\
-        | Quantile | Python Proxy | Rust `llm-proxy` |\n\
+        | Quantile | Baseline | Candidate |\n\
         | --- | ---: | ---: |\n\
         | min | {py_min:.2} | {rs_min:.2} |\n\
         | p50 | {py_p50:.2} | {rs_p50:.2} |\n\
@@ -571,7 +707,7 @@ fn build_comparison_report(
         | mean | {py_mean:.2} | {rs_mean:.2} |\n\n\
         - **Mann-Whitney U**: $U = {u_stat:.1}$, $z = {z_score:.3}$, $p = {mw_p:.4e}$\n\n\
         ## Workload & SQLite DB Integrity Audit\n\n\
-        | Metric | Python Proxy | Rust `llm-proxy` |\n\
+        | Metric | Baseline | Candidate |\n\
         | --- | ---: | ---: |\n\
         | Total Requests (Warmup + Meas) | {py_total_reqs} | {rs_total_reqs} |\n\
         | Measurement 2xx Completed | {py_ok} | {rs_ok} |\n\
@@ -767,7 +903,9 @@ fn pick_free_port() -> Result<u16, std::io::Error> {
 fn find_repo_root() -> PathBuf {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     for ancestor in cwd.ancestors() {
-        if ancestor.join("proxy").join("llm_telemetry_proxy.py").is_file() {
+        if (ancestor.join("Cargo.toml").is_file() && ancestor.join("crates").is_dir())
+            || ancestor.join("dashboard").join("server.py").is_file()
+        {
             return ancestor.to_path_buf();
         }
     }
@@ -781,7 +919,6 @@ fn find_rust_bin(repo_root: &Path) -> PathBuf {
         "llm-proxy"
     };
     let rel = repo_root
-        .join("RUST")
         .join("target")
         .join("release")
         .join(bin_name);
@@ -789,7 +926,6 @@ fn find_rust_bin(repo_root: &Path) -> PathBuf {
         return rel;
     }
     let dbg = repo_root
-        .join("RUST")
         .join("target")
         .join("debug")
         .join(bin_name);

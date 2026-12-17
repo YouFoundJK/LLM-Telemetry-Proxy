@@ -25,8 +25,8 @@ from typing import Optional, Dict, Any, Tuple
 import aiohttp
 
 try:
-    from proxy.proxy_auth import proxy_auth_headers
-    from proxy.env_secrets import EnvSecretStore, redact_secrets, register_secret, _is_secret_var_name
+    from dashboard.proxy_auth import proxy_auth_headers
+    from dashboard.env_secrets import EnvSecretStore, redact_secrets, register_secret, _is_secret_var_name
 except ImportError:
     try:
         from proxy_auth import proxy_auth_headers
@@ -41,12 +41,12 @@ except ImportError:
         _is_secret_var_name = lambda n: False
 
 try:
-    from proxy.repo_paths import resolve_repo_root, REPO_ROOT
+    from dashboard.repo_paths import resolve_repo_root, REPO_ROOT
 except ImportError:
     _repo_guess = Path(__file__).resolve().parent.parent
     if str(_repo_guess) not in sys.path:
         sys.path.insert(0, str(_repo_guess))
-    from proxy.repo_paths import resolve_repo_root, REPO_ROOT
+    from dashboard.repo_paths import resolve_repo_root, REPO_ROOT
 
 DASHBOARD_DIR = REPO_ROOT / "dashboard"
 
@@ -100,28 +100,18 @@ def get_log_file() -> Path:
     return get_data_dir() / "proxy.log"
 
 
-def get_proxy_script_path() -> Path:
-    candidates = [
-        REPO_ROOT / "proxy" / "llm_telemetry_proxy.py",
-        DASHBOARD_DIR.parent / "proxy" / "llm_telemetry_proxy.py",
-        DASHBOARD_DIR / "proxy" / "llm_telemetry_proxy.py",
-    ]
-    for c in candidates:
-        if c.exists():
-            return c
-    return candidates[0]
-
-
 def get_proxy_binary_path() -> Optional[Path]:
-    """Check for pre-compiled standalone native binary."""
-    exts = [".exe"] if sys.platform == "win32" else ["", ".bin"]
-    candidates = []
-    for d in [REPO_ROOT / "dist", REPO_ROOT / "bin"]:
-        for name in ["llm_telemetry_proxy", "llm_proxy"]:
-            for ext in exts:
-                candidates.append(d / f"{name}{ext}")
-                candidates.append(d / f"{name}.dist" / f"{name}{ext}")
-    for c in candidates:
+    """Locate the Rust llm-proxy release/debug binary."""
+    env_bin = os.environ.get("LLM_PROXY_RUST_BIN")
+    if env_bin:
+        p = Path(env_bin)
+        if p.is_file() and (sys.platform == "win32" or os.access(p, os.X_OK)):
+            return p
+    bin_name = "llm-proxy.exe" if sys.platform == "win32" else "llm-proxy"
+    for c in [
+        REPO_ROOT / "target" / "release" / bin_name,
+        REPO_ROOT / "target" / "debug" / bin_name,
+    ]:
         if c.is_file() and (sys.platform == "win32" or os.access(c, os.X_OK)):
             return c
     return None
@@ -129,9 +119,8 @@ def get_proxy_binary_path() -> Optional[Path]:
 
 def get_db_compress_script_path() -> Path:
     candidates = [
-        REPO_ROOT / "proxy" / "db_compress.py",
-        DASHBOARD_DIR.parent / "proxy" / "db_compress.py",
-        DASHBOARD_DIR / "proxy" / "db_compress.py",
+        DASHBOARD_DIR / "db_compress.py",
+        REPO_ROOT / "dashboard" / "db_compress.py",
     ]
     for c in candidates:
         if c.exists():
@@ -497,11 +486,10 @@ class ProxyManager:
                 }
 
         proxy_bin = get_proxy_binary_path()
-        script_path = get_proxy_script_path()
-        if not proxy_bin and not script_path.exists():
+        if not proxy_bin:
             return {
                 "success": False,
-                "error": f"Proxy executable or script not found at {script_path}",
+                "error": "Rust llm-proxy binary not found in target/release/llm-proxy. Build it first with './start.sh build'.",
             }
 
         cls._last_known_port = port
@@ -511,23 +499,16 @@ class ProxyManager:
         log_file = get_log_file()
         log_file.parent.mkdir(parents=True, exist_ok=True)
 
-        if proxy_bin:
-            cmd = [
-                str(proxy_bin),
-                "--port", str(port),
-                "--host", host,
-                "--upstream", upstream,
-                "--token-limit", str(token_limit),
-            ]
-        else:
-            cmd = [
-                sys.executable,
-                str(script_path),
-                "--port", str(port),
-                "--host", host,
-                "--upstream", upstream,
-                "--token-limit", str(token_limit),
-            ]
+        cmd = [
+            str(proxy_bin),
+            "--no-dash-gate",
+            "--port", str(port),
+            "--host", host,
+            "--upstream", upstream,
+            "--token-limit", str(token_limit),
+            "--pid-file", str(get_pid_file()),
+            "--log-file", str(log_file),
+        ]
         if max_concurrent is not None:
             cmd.extend(["--max-concurrent", str(max_concurrent)])
         if slot_cooldown_ms is not None:
@@ -540,10 +521,7 @@ class ProxyManager:
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with open(log_file, "a", encoding="utf-8") as lf:
             lf.write(f"\n\n=== [LLM Telemetry Proxy Launch at {ts}] ===\n")
-            if proxy_bin:
-                lf.write(f"Mode: Pre-compiled Native Binary ({proxy_bin})\n")
-            else:
-                lf.write("Mode: Python Script\n")
+            lf.write(f"Mode: Rust Binary ({proxy_bin})\n")
             lf.write(f"Command: {' '.join(cmd)}\n")
             lf.flush()
 
@@ -551,18 +529,6 @@ class ProxyManager:
 
         try:
             env = dict(os.environ)
-            if sys.platform != "win32" and "LD_PRELOAD" not in env:
-                for lib in [
-                    "/usr/lib/x86_64-linux-gnu/libjemalloc.so.2",
-                    "/usr/lib/aarch64-linux-gnu/libjemalloc.so.2",
-                    "/usr/lib64/libjemalloc.so.2",
-                    "/usr/lib/libjemalloc.so.2",
-                    "/usr/lib/x86_64-linux-gnu/libmimalloc.so.2",
-                    "/usr/lib/libmimalloc.so.2",
-                ]:
-                    if os.path.isfile(lib):
-                        env["LD_PRELOAD"] = lib
-                        break
 
             kwargs: Dict[str, Any] = {
                 "stdout": log_out,
@@ -791,9 +757,9 @@ class ProxyManager:
                     "output": out_str + ("\nErrors:\n" + err_str if err_str else ""),
                 }
 
-            # Fallback when running inside a standalone Nuitka binary without external Python
+            # Fallback in-process execution
             try:
-                from proxy.db_compress import compress as run_compress_fn
+                from dashboard.db_compress import compress as run_compress_fn
             except ImportError:
                 from db_compress import compress as run_compress_fn
 

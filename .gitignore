@@ -1,7 +1,12 @@
+# Rust / Cargo
+/target/
+/bench_results/
+
 # Python
 __pycache__/
 *.py[cod]
 *$py.class
+.pytest_cache/
 .venv/
 env/
 venv/

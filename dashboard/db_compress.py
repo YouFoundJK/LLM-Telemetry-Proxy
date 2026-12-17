@@ -25,7 +25,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
 try:
-    from proxy.repo_paths import (
+    from dashboard.repo_paths import (
         resolve_repo_root,
         REPO_ROOT,
         OPTIONAL_TELEMETRY_COLUMNS,
@@ -38,7 +38,7 @@ except ImportError:
     _repo_guess = Path(__file__).resolve().parent.parent
     if str(_repo_guess) not in sys.path:
         sys.path.insert(0, str(_repo_guess))
-    from proxy.repo_paths import (
+    from dashboard.repo_paths import (
         resolve_repo_root,
         REPO_ROOT,
         OPTIONAL_TELEMETRY_COLUMNS,

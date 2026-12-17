@@ -6,7 +6,8 @@ This guide walks you through setting up, configuring, and connecting your applic
 
 ## 📋 Prerequisites
 
-- **Python**: Version 3.10 or higher.
+- **Rust & Cargo**: Stable Rust toolchain (`rustup`) + C linker (`build-essential` on Linux, MSVC Build Tools on Windows).
+- **Python**: Version 3.10+ (for the on-demand dashboard UI and `dashboard/db_compress.py`).
 - **Operating System**: Linux, macOS, or Windows.
 - **Upstream API Key**: API key for your target LLM provider (OpenAI, e-INFRA, OpenRouter, Together AI, etc.).
 
@@ -14,7 +15,7 @@ This guide walks you through setting up, configuring, and connecting your applic
 
 ## 📦 Installation
 
-Clone the repository and set up a virtual environment:
+Clone the repository, install lightweight dashboard dependencies, and build the native Rust proxy:
 
 === "Linux / macOS"
 
@@ -24,8 +25,9 @@ Clone the repository and set up a virtual environment:
 
     python3 -m venv .venv
     source .venv/bin/activate
-
     pip install -r requirements.txt
+
+    ./start.sh build
     ```
 
 === "Windows (PowerShell)"
@@ -36,8 +38,9 @@ Clone the repository and set up a virtual environment:
 
     python -m venv .venv
     .venv\Scripts\Activate.ps1
-
     pip install -r requirements.txt
+
+    cargo build --release -p llm-proxy
     ```
 
 ---
@@ -46,38 +49,41 @@ Clone the repository and set up a virtual environment:
 
 ### Unified Service Launcher (`start.sh`)
 
-The repository includes a control script `start.sh` (which proxies to `dashboard/dashboard.sh`) to start, stop, restart, and monitor services.
+The repository includes `start.sh` as an interactive Control Center and scriptable CLI supervisor for the Rust proxy (`:9090`) and lazy Dashboard Gatekeeper (`:9118`).
 
 ```bash
-# Start both Dashboard (:9118) and Proxy Gateway (:9090)
-./start.sh start --with-proxy
+# Start Rust Proxy (:9090) + Lazy Dashboard Gatekeeper (:9118)
+./start.sh start
 
-# Optional: Build experimental Nuitka binary (not recommended — see Maintenance docs)
-# ./start.sh build
+# Force rebuild native binary (-C target-cpu=native)
+./start.sh build --force
 
-# View service health and listening PIDs
+# View service health, RSS memory, and listening PIDs
 ./start.sh status
 
 # View the Dashboard web URL
 ./start.sh url
 
 # View recent Proxy logs
-./start.sh proxy logs 50
+./start.sh logs proxy 50
+
+# Run Rust + Dashboard verification test suite
+./start.sh test
 
 # Stop all running services
-./start.sh stop --all
+./start.sh stop
 ```
 
 ---
 
 ### Manual Process Execution
 
-You can run the proxy gateway and dashboard server independently:
+You can run the Rust proxy binary and dashboard server independently:
 
-#### 1. Start the Proxy Gateway
+#### 1. Start the Rust Proxy Gateway
 
 ```bash
-python proxy/llm_telemetry_proxy.py \
+./target/release/llm-proxy \
   --port 9090 \
   --host 0.0.0.0 \
   --upstream https://api.openai.com/v1
@@ -191,5 +197,16 @@ After sending a test request:
 1. Open `http://localhost:9118` to see the new call reflected in the real-time summary cards and latency charts.
 2. Or query SQLite directly using the CLI helper:
    ```bash
-   python proxy/llm_telemetry_query.py --recent 1
+   python dashboard/telemetry_query.py --recent 1
    ```
+
+### Automated Test Suite
+
+Verify both the Rust proxy/DashGate suite and the Dashboard/DB compaction suite:
+
+```bash
+./start.sh test
+# Or directly:
+cargo test --workspace --release
+python -m unittest discover -s tests -p "test_*.py"
+```

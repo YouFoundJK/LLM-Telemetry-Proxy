@@ -12,16 +12,16 @@ As millions of LLM requests are processed, the SQLite database grows. The built-
 
 ```bash
 # 1. Read-only preview without modifying data
-python proxy/db_compress.py --dry-run
+python dashboard/db_compress.py --dry-run
 
 # 2. Execute 30-day rollup database compression (auto-cleans .db.bak on success)
-python proxy/db_compress.py
+python dashboard/db_compress.py
 
 # 3. Execute and keep the verified pre-compression backup (.db.bak) on disk
-python proxy/db_compress.py --keep-backup
+python dashboard/db_compress.py --keep-backup
 
 # 4. Additional optional flags
-python proxy/db_compress.py --db data/llm_telemetry.db --keep-days 30 --bucket-days 30 --skip-disk-check --skip-vacuum
+python dashboard/db_compress.py --db data/llm_telemetry.db --keep-days 30 --bucket-days 30 --skip-disk-check --skip-vacuum
 ```
 
 ### Triggering via Dashboard Control Panel & API
@@ -47,10 +47,10 @@ When triggered from the Dashboard Control Panel (or CLI with `--keep-backup`), `
 ### Restoring from Backup (`llm_telemetry.db.bak`)
 
 ```bash
-./start.sh stop --all
+./start.sh stop
 rm -f data/llm_telemetry.db-wal data/llm_telemetry.db-shm
 cp data/llm_telemetry.db.bak data/llm_telemetry.db
-./start.sh start --with-proxy
+./start.sh start
 ```
 
 ### Automation via Cron
@@ -58,7 +58,7 @@ cp data/llm_telemetry.db.bak data/llm_telemetry.db
 To automate database compaction every Sunday at 3:00 AM:
 
 ```bash
-0 3 * * 0 /path/to/llm-proxy/.venv/bin/python /path/to/llm-proxy/proxy/db_compress.py >> /path/to/llm-proxy/data/db_compress.log 2>&1
+0 3 * * 0 /path/to/llm-proxy/.venv/bin/python /path/to/llm-proxy/dashboard/db_compress.py >> /path/to/llm-proxy/data/db_compress.log 2>&1
 ```
 
 ---
@@ -106,71 +106,69 @@ curl -X POST http://localhost:9118/api/raw-log/clear
 
 ## 🔄 Service Lifecycle Management
 
-Use `dashboard/dashboard.sh` or `start.sh` for reliable service control:
+Use `start.sh` for reliable service control:
 
 ```bash
-# Graceful restart with port configuration
-./start.sh restart 9118
+# Graceful restart (rebuilds Rust if sources changed)
+./start.sh restart
 
-# Stop all processes (including proxy)
-./start.sh stop --all
+# Stop all running project processes
+./start.sh stop
 ```
 
 ---
 
-## ⚡ 24/7 High-Performance Server Deployment & Native C-Extension Compilation
-
-For servers running the proxy permanently, maximum throughput, minimal CPU usage, and zero memory creep are achieved via Native C-Extension compilation (`Nuitka --module`), async accelerators (`uvloop`, `orjson`), and anti-fragmentation memory allocators (`jemalloc`).
+## ⚡ 24/7 High-Performance Server Deployment (`systemd` + Native Rust)
 
 ### 1. Server Prerequisites (Debian/Ubuntu)
 
 ```bash
-# Install GCC compiler, Python C-headers, and jemalloc (one-time sudo)
-sudo apt-get update && sudo apt-get install -y gcc g++ python3-dev libjemalloc2 ccache
+sudo apt-get update && sudo apt-get install -y build-essential
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+source "$HOME/.cargo/env"
 ```
 
-### 2. Install Accelerators & Compiler
-
-In your Python virtual environment on the server:
+### 2. Install Dashboard Dependencies (Optional, for on-demand Web UI & `db_compress.py`)
 
 ```bash
 pip install -r requirements.txt
-# Installs: aiohttp, orjson (SIMD Rust JSON), uvloop (libuv), nuitka (C compiler)
 ```
 
-### 3. Compile Native C-Extension Modules
-
-Compile the performance-critical proxy modules (`model_router`, `proxy_forwarder`, `proxy_stream`, `fast_json`, `telemetry_db`, `payload_inspector`) into native `.so` shared libraries:
+### 3. Build Native Rust Binary
 
 ```bash
 ./start.sh build
-# or: python scripts/build_binaries.py --mode modules
+# or directly: RUSTFLAGS="-C target-cpu=native" cargo build --release -p llm-proxy
 ```
 
-The compiled native modules (`*.so`) are generated exclusively in `dist/modules/`, keeping the source tree 100% pure `.py`. When the proxy starts in accelerated mode, `setup_native_modules_path()` loads the compiled `.so` C-extensions from `dist/modules/`.
-
-### 4. Start & Supervise
+### 4. Start & Supervise (`./start.sh` or `systemd`)
 
 ```bash
-./start.sh start --with-proxy
-# or: ./dashboard.sh proxy start
+./start.sh start
+
+# Or install the systemd service:
+sudo cp deploy/llm-proxy-rust.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now llm-proxy-rust
 ```
 
-`dashboard.sh` automatically:
-- Detects the compiled native `.so` modules and loads them with native C speed.
-- Detects `libjemalloc.so.2` and preloads it via `LD_PRELOAD` to permanently prevent heap memory fragmentation.
-- Falls back gracefully to `.py` source files if `.so` modules are absent.
-
-### 5. Resource Profiling & Benchmark Comparison Tool (`benchmark_monitor.py`)
-
-A standalone profiler is available in `scripts/benchmark_monitor.py` to measure and compare real-world performance:
+### 5. Statistical Soak Benchmarking (`bench-harness`)
 
 ```bash
-# Profile running proxy for 30 minutes (1800s)
-python scripts/benchmark_monitor.py record --output native_modules_run.csv --duration 1800
+# Run a 30-minute soak test (1800s measurement + 120s warmup)
+cargo run --release -p bench-harness -- soak --duration 1800 --warmup 120 --concurrency 12 --output-dir target/bench_results
+```
 
-# Compare against a baseline recording
-python scripts/benchmark_monitor.py compare baseline.csv native_modules_run.csv
+### 6. Automated Test Suite & Linting
+
+```bash
+# Run full Rust workspace + Dashboard/DB compaction test suites
+./start.sh test
+
+# Or run each check directly:
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --release
+python -m unittest discover -s tests -p "test_*.py"
 ```
 
 

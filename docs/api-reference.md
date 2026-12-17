@@ -103,4 +103,4 @@ Triggers an automated background pull from the LiteLLM pricing dataset, updating
 | `POST` | `/api/proxy/restart` | Gracefully restarts the proxy process. |
 | `GET` | `/api/proxy/logs` | Reads recent stdout/stderr output lines from `data/proxy.log`. |
 | `POST` | `/api/proxy/clear-logs` | Clears `data/proxy.log`. |
-| `POST` | `/api/db/compress` | Triggers 30-day rollup compaction (`proxy/db_compress.py`). Supports `?dry_run=1` and `keep_backup` (default `true`, retaining `llm_telemetry.db.bak`). |
+| `POST` | `/api/db/compress` | Triggers 30-day rollup compaction (`dashboard/db_compress.py`). Supports `?dry_run=1` and `keep_backup` (default `true`, retaining `llm_telemetry.db.bak`). |

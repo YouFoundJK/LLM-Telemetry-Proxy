@@ -1,13 +1,6 @@
-# Core Runtime Dependencies
+# On-Demand Dashboard Server (woken lazily by Rust llm-proxy DashGate)
 aiohttp>=3.14.5
-
-# High-Performance Accelerators (Recommended for 24/7 Production)
 orjson>=3.13.0
-uvloop>=0.24.0; sys_platform != "win32"
-
-# Native Binary Build Tools (for compiling with ./dashboard.sh build)
-nuitka>=4.4.3
-patchelf>=0.19.3.0; sys_platform == "linux"
 
 # Optional Documentation Site (MkDocs Material)
 mkdocs>=1.6.1

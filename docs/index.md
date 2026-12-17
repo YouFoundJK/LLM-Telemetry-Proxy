@@ -2,7 +2,7 @@
 
 Welcome to the **LLM Telemetry Proxy & Observability Suite** documentation.
 
-This suite provides a lightweight, non-intrusive reverse proxy and real-time visualization platform for Large Language Model (LLM) APIs.
+This suite provides a lightweight, ultra-low-footprint **Rust reverse proxy** (`:9090`, ~27 MB RSS) paired with a **zero-idle-RAM on-demand Dashboard** (`:9118`, auto-killed after 600s of inactivity) for Large Language Model (LLM) APIs.
 
 <p align="center">
   <img src="assets/cover-image.png" alt="LLM Telemetry Dashboard Preview" width="100%" style="border-radius: 8px; box-shadow: 0 4px 20px rgba(0,0,0,0.15);" />

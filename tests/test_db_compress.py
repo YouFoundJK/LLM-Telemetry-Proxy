@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Comprehensive Test Suite for 30-Day Telemetry Rollup Compaction (proxy/db_compress.py)
+Comprehensive Test Suite for 30-Day Telemetry Rollup Compaction (dashboard/db_compress.py)
 and downstream query/API integration.
 Uses isolated temporary SQLite databases (never touches data/llm_telemetry.db).
 """
@@ -20,18 +20,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from proxy import db_compress, telemetry_db
-from proxy import llm_telemetry_query
+from dashboard import db_compress, repo_paths, telemetry_query as llm_telemetry_query
 from dashboard.server import create_app
 
 
 def _init_temp_db(db_path: Path) -> None:
-    orig_db = telemetry_db.DB_PATH
-    telemetry_db.DB_PATH = db_path
-    try:
-        telemetry_db.init_db()
-    finally:
-        telemetry_db.DB_PATH = orig_db
+    repo_paths.init_db(db_path)
 
 
 def _insert_api_row(
@@ -464,15 +458,34 @@ class TestDbCompress30Day(unittest.TestCase):
         stop_flag = threading.Event()
 
         def writer():
-            orig_db = telemetry_db.DB_PATH
-            telemetry_db.DB_PATH = self.db_path
+            wconn = None
             try:
+                wconn = sqlite3.connect(str(self.db_path), timeout=5.0)
+                wconn.execute("PRAGMA journal_mode=WAL")
+                wconn.execute("PRAGMA busy_timeout=5000")
                 while not stop_flag.is_set():
-                    telemetry_db.log_call("glm-5.2", "/v1/chat/completions", 50, 10, 50.0, 200.0, 50.0, 1.0, 100.0, "glm", 200, None)
+                    try:
+                        _insert_api_row(
+                            wconn,
+                            datetime.now(timezone.utc).isoformat(),
+                            input_tokens=50,
+                            output_tokens=10,
+                            ttfb_ms=50.0,
+                            total_ms=200.0,
+                            tokens_per_s=50.0,
+                            server_running=1.0,
+                            server_tok_s=100.0,
+                            server_model="glm",
+                        )
+                        wconn.commit()
+                    except sqlite3.OperationalError:
+                        # Expected briefly during BEGIN IMMEDIATE compaction swap
+                        pass
             except Exception as e:
                 errors.append(e)
             finally:
-                telemetry_db.DB_PATH = orig_db
+                if wconn is not None:
+                    wconn.close()
 
         t = threading.Thread(target=writer)
         t.start()

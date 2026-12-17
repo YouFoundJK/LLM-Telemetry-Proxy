@@ -2,6 +2,9 @@
 
 The **Telemetry Dashboard** (`http://localhost:9118`) is an interactive web application that provides real-time visibility into LLM usage, performance benchmarks, and cost breakdown.
 
+> [!NOTE]
+> Under the Rust `llm-proxy` supervisor (`DashGate`), port `9118` consumes **0.0 MB** of dashboard RAM when idle. Opening the UI in your browser automatically wakes `dashboard/server.py` on demand and auto-terminates it after `600s` of inactivity.
+
 ---
 
 ## 🖥 Key Views & Capabilities

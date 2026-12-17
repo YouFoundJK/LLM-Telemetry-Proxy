@@ -29,31 +29,37 @@ from aiohttp import web
 _repo_guess = Path(__file__).resolve().parent.parent
 if str(_repo_guess) not in sys.path:
     sys.path.insert(0, str(_repo_guess))
-if str(_repo_guess / "proxy") not in sys.path:
-    sys.path.insert(0, str(_repo_guess / "proxy"))
-
-from proxy.repo_paths import (
-    resolve_repo_root,
-    REPO_ROOT,
-    setup_native_modules_path,
-    load_model_mapping_file,
-    resolve_model_from_mapping,
-)
-DASHBOARD_DIR = REPO_ROOT / "dashboard"
-setup_native_modules_path()
 
 try:
-    from proxy.model_router import ModelRouter, mask_api_key, _looks_masked
+    from dashboard.repo_paths import (
+        resolve_repo_root,
+        REPO_ROOT,
+        load_model_mapping_file,
+        resolve_model_from_mapping,
+        init_db,
+    )
+except ImportError:
+    from repo_paths import (
+        resolve_repo_root,
+        REPO_ROOT,
+        load_model_mapping_file,
+        resolve_model_from_mapping,
+        init_db,
+    )
+DASHBOARD_DIR = REPO_ROOT / "dashboard"
+
+try:
+    from dashboard.route_config import ModelRouter, mask_api_key, _looks_masked
 except ImportError:
     try:
-        from model_router import ModelRouter, mask_api_key, _looks_masked
+        from route_config import ModelRouter, mask_api_key, _looks_masked
     except ImportError:
         ModelRouter = None
         mask_api_key = lambda k: "***" if k else None
         _looks_masked = lambda v: False
 
 try:
-    from proxy.fast_json import json_loads, json_dumps, json_dumps_bytes
+    from dashboard.fast_json import json_loads, json_dumps, json_dumps_bytes
 except ImportError:
     try:
         from fast_json import json_loads, json_dumps, json_dumps_bytes
@@ -67,11 +73,11 @@ except ImportError:
     from dashboard.proxy_manager import ProxyManager, get_persisted_token_budget, persist_daily_token_limit_file
 
 try:
-    from proxy.proxy_auth import (
+    from dashboard.proxy_auth import (
         proxy_auth_headers, ACCESS_KEYS_ENV, ACCESS_KEY_ALIAS_ENV, MIN_KEY_LENGTH,
         parse_access_keys, generate_proxy_access_key,
     )
-    from proxy.env_secrets import EnvSecretStore, default_env_path_for, redact_secrets
+    from dashboard.env_secrets import EnvSecretStore, default_env_path_for, redact_secrets
 except ImportError:
     try:
         from proxy_auth import (
@@ -101,14 +107,6 @@ def _proxy_headers() -> Dict[str, str]:
         return proxy_auth_headers(env_file=env_path)
     except Exception:
         return {}
-
-try:
-    from proxy.telemetry_db import init_db
-except ImportError:
-    try:
-        from telemetry_db import init_db
-    except ImportError:
-        init_db = None
 
 # ── Config & Path Resolvers ──────────────────────────────────────────────────
 STATUS_API = "https://llm.ai.e-infra.cz/status/api/v1/models"
@@ -338,7 +336,7 @@ def get_db():
     if not db_path.exists():
         if init_db:
             try:
-                init_db()
+                init_db(db_path)
             except Exception as e:
                 print(f"[dashboard] Warning initializing DB: {e}", file=sys.stderr)
         else:
@@ -1950,7 +1948,7 @@ def main():
     db_path = get_db_path()
     if init_db and not db_path.exists():
         try:
-            init_db()
+            init_db(db_path)
         except Exception as e:
             print(f"[dashboard] Warning initializing DB: {e}", file=sys.stderr)
 

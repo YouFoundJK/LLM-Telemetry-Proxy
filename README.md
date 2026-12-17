@@ -5,8 +5,8 @@
 **A lightweight, zero-intrusive reverse proxy and full control dashboard for your LLM workflows.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
-[![Python: 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
-[![Dashboard: Built-in](https://img.shields.io/badge/Dashboard-Web%20UI-emerald?style=flat-square)](http://localhost:9118)
+[![Rust: Tokio + Axum](https://img.shields.io/badge/Proxy-Rust%20Native-orange?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
+[![Dashboard: On-Demand](https://img.shields.io/badge/Dashboard-Lazy%20Web%20UI-emerald?style=flat-square)](http://localhost:9118)
 [![Docs: MkDocs](https://img.shields.io/badge/Docs-Material-purple?style=flat-square)](https://youfoundjk.github.io/LLM-Telemetry-Proxy/)
 
 <br/>
@@ -54,12 +54,12 @@ Setup is as simple as pointing your API calls to this local proxy (`http://local
   </tr>
   <tr>
     <td width="50%">
-      <h3>⚡ 24/7 Production Engine</h3>
-      <p>Integrated with <code>uvloop</code> (C / libuv), <code>orjson</code> (Rust SIMD), and <code>jemalloc</code> anti-fragmentation memory preloading.</p>
+      <h3>⚡ Ultra-Low-Footprint Rust Engine</h3>
+      <p>Built from the ground up with <code>tokio</code>, <code>axum</code>, <code>rustls</code>, batched <code>rusqlite</code> WAL, and <code>mimalloc</code> — ~27 MB RSS under 24/7 production load with zero GC pauses.</p>
     </td>
     <td width="50%">
-      <h3>🏎 Native C-Extension Compilation</h3>
-      <p>Compile CPU-hot proxy modules into native C-extensions (<code>./start.sh build</code> via Nuitka). Python automatically loads <code>.so</code> shared libraries with native machine-code speed and ~35–45 MB RAM footprint.</p>
+      <h3>💤 Zero-Idle-RAM Lazy Dashboard</h3>
+      <p>The integrated <code>DashGate</code> supervisor listens on <code>:9118</code>, wakes <code>dashboard/server.py</code> on demand when you open the UI, and auto-kills it after 600s of inactivity.</p>
     </td>
   </tr>
 </table>
@@ -68,29 +68,30 @@ Setup is as simple as pointing your API calls to this local proxy (`http://local
 
 ## 🚀 Quick Start in 3 Steps
 
-### 1. Install Dependencies
+### 1. Install Dependencies & Build Rust Binary
 
 ```bash
 git clone https://github.com/your-org/llm-proxy.git
 cd llm-proxy
 
-# Set up virtual environment
-python -m venv .venv
+# Optional: lightweight Python venv for the on-demand dashboard & db_compress.py
+python3 -m venv .venv
 source .venv/bin/activate  # On Windows: .venv\Scripts\activate
-
-# Install requirements
 pip install -r requirements.txt
+
+# Build native Rust proxy binary (-C target-cpu=native)
+./start.sh build
 ```
 
-### 2. Start the Dashboard & Proxy
+### 2. Start the Proxy & Lazy Dashboard Gatekeeper
 
-Launch the entire suite with a single command:
+Launch via the interactive Control Center or directly in CLI mode:
 
 ```bash
-./start.sh start --with-proxy
+./start.sh start
 ```
 
-> Open **[`http://localhost:9118`](http://localhost:9118)** in your browser. Check the control panel to update your upstream URL or restart the proxy if necessary. You're ready to go!
+> Open **[`http://localhost:9118`](http://localhost:9118)** in your browser — `DashGate` wakes the dashboard automatically on first request. Check the control panel to update your upstream URL, token budget, or model routes.
 
 ---
 
@@ -136,49 +137,64 @@ curl http://localhost:9090/v1/chat/completions \
 
 ---
 
-## ⚡ 24/7 Production Engine & Native C-Extension Pre-Compilation
+## ⚡ 24/7 Production Engine & `systemd` Deployment
 
-For servers running the proxy permanently, maximum throughput, minimal CPU usage, and stable memory are achieved via Native C-Extension compilation (`Nuitka --module`), async accelerators (`uvloop`, `orjson`), and anti-fragmentation memory allocators (`jemalloc`):
+The core proxy (`crates/llm-proxy`) runs as a single static-linked native binary (`target/release/llm-proxy`) with `mimalloc`, `rustls`, `tokio`, and batched SQLite WAL writes:
 
-- **🏎 Native C-Extension Modules (`.so`)**: Pre-compile performance-critical proxy modules (`model_router`, `proxy_forwarder`, `proxy_stream`, `fast_json`, `telemetry_db`, `payload_inspector`) into native C shared libraries via Nuitka with Link-Time Optimization (`--lto=yes`), running at pure machine-code speed while maintaining a tiny **~35–45 MB RAM** footprint.
-- **⚡ C/libuv Event Loop (`uvloop`)**: Replaces Python's default asyncio with `libuv`, multiplying asynchronous network socket throughput by 2x–3x.
-- **🦀 Rust SIMD JSON (`orjson`)**: Ultra-fast, zero-copy deserialization of SSE chunks and prompt payloads directly from raw incoming bytes.
-- **🛡 Anti-Fragmentation Allocator (`jemalloc`)**: Auto-preloaded by `start.sh` to prevent Linux `glibc malloc` heap fragmentation during months of continuous uptime.
+- **~27 MB RAM Footprint**: Zero Python interpreter or GC overhead on the 24/7 inference hot path.
+- **On-Demand Dashboard (`DashGate`)**: Listens on `:9118` with 0.0 MB idle dashboard RAM; spawns `dashboard/server.py` on demand and reaps it after `600s` of inactivity.
+- **Short-Lived Maintenance Tools**: `dashboard/db_compress.py` (30-day rollup compaction), `dashboard/update_model_costs.py`, and `dashboard/telemetry_query.py` run only on demand.
 
-### Production Setup
+### Production Setup (Linux / `systemd`)
 
 ```bash
-# 1. Install prerequisites (Debian/Ubuntu)
-sudo apt-get update && sudo apt-get install -y gcc g++ python3-dev libjemalloc2 ccache
+# 1. Install Rust toolchain & C build tools (one-time)
+sudo apt-get update && sudo apt-get install -y build-essential
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+source "$HOME/.cargo/env"
 
-# 2. Install dependencies
-pip install -r requirements.txt
-
-# 3. Compile Native C-Extension Modules
+# 2. Build native release binary (-C target-cpu=native)
 ./start.sh build
 
-# 4. Start the service (automatically prioritizes native .so modules)
-./start.sh start --with-proxy
+# 3. Run directly via ./start.sh OR install systemd service:
+sudo cp deploy/llm-proxy-rust.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now llm-proxy-rust
 ```
 
 ---
 
-## 📊 Performance Profiling & Benchmarking (Python vs Native Binary)
+## 📊 Statistical Soak Benchmarking (`bench-harness`)
 
-Curious about the exact RAM, CPU, and latency differences on your hardware? A dedicated profiler with zero external dependencies is included in `scripts/benchmark_monitor.py`:
+Verify zero memory leaks (OLS slope, 95% CI, $p$-value), CPU/request, handle stability, and 1:1 SQLite row integrity against the built-in zero-token `mock-upstream`:
 
 ```bash
-# 1. Record 30 minutes of the Python baseline
-python3 scripts/benchmark_monitor.py record --output python_run.csv --duration 1800
+# Run a 30-minute soak benchmark (1800s measurement + 120s warmup)
+cargo run --release -p bench-harness -- soak --duration 1800 --warmup 120 --concurrency 12 --output-dir target/bench_results
+```
 
-# 2. Restart with the pre-compiled native binary
-./start.sh proxy restart
+---
 
-# 3. Record 30 minutes of the Native Binary
-python3 scripts/benchmark_monitor.py record --output native_run.csv --duration 1800
+## 🧪 Workspace Architecture & Automated Test Suite
 
-# 4. Generate side-by-side comparison report
-python3 scripts/benchmark_monitor.py compare python_run.csv native_run.csv
+| Component | Role |
+| :--- | :--- |
+| `crates/proxy-types` | Shared route, retry policy, circuit breaker, token budget, and OpenAI telemetry DTOs. |
+| `crates/llm-proxy` | 24/7 native Rust proxy (`:9090`) + zero-idle-RAM `DashGate` dashboard supervisor (`:9118`). |
+| `crates/mock-upstream` | Zero-token realistic streaming LLM upstream for tests and soak benchmarks. |
+| `crates/bench-harness` | Statistical memory-leak (OLS), CPU, latency, and SQLite integrity auditor. |
+| `dashboard/` | On-demand Web UI (`server.py`, woken lazily by `DashGate`) & short-lived maintenance tools (`db_compress.py`, `update_model_costs.py`, `telemetry_query.py`). |
+
+Run the full verification suite at any time:
+
+```bash
+# Run both Rust workspace tests (32 tests) and Dashboard/DB compaction tests (35 tests)
+./start.sh test
+
+# Or run individually:
+cargo test --workspace --release
+cargo clippy --workspace --all-targets -- -D warnings
+python -m unittest discover -s tests -p "test_*.py"
 ```
 
 ---

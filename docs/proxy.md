@@ -131,49 +131,20 @@ The proxy offers a Server-Sent Events (SSE) feed at `/v1/raw-log/stream` that tr
 
 ---
 
-### 5. 24/7 Production Engine & Native C-Extension Acceleration
+### 5. 24/7 Rust Production Engine & Statistical Soak Benchmarking
 
-For permanent server deployments with minimal CPU and RAM footprints, the proxy combines native C/Rust runtime accelerators with Nuitka Native C-Extension compilation (`--module`):
+The proxy gateway (`crates/llm-proxy`) is a ground-up Rust implementation built on `tokio`, `axum`, `rustls`, batched `rusqlite` WAL, and `mimalloc`:
 
-#### Production Accelerators & Compilation Modes
+- **Low Memory Footprint**: Runs 24/7 in **~27 MB RSS** with zero garbage collection pauses.
+- **Lazy Dashboard Supervision (`DashGate`)**: Keeps `dashboard/server.py` at **0.0 MB** when idle and auto-kills it after 600s of inactivity.
+- **Native CPU Tuning**: Built via `./start.sh build` with `RUSTFLAGS="-C target-cpu=native"`.
 
-| Accelerator | Impact | How |
-| :--- | :--- | :--- |
-| **Native C-Extensions (`.so`)** | Native C machine code for routing, parsing, streaming, and DB logging | `./start.sh build` (Nuitka `--module`) — compiled to `dist/modules/` |
-| **`uvloop`** (C / `libuv`) | 2x–3x async I/O socket throughput | `pip install uvloop` — auto-detected at startup |
-| **`orjson`** (Rust SIMD) | 5x–10x faster JSON serialization | `pip install orjson` — auto-detected at startup |
-| **`jemalloc`** | Zero Linux `glibc malloc` heap fragmentation | `sudo apt install libjemalloc2` — auto-preloaded by `start.sh` |
+#### Soak Benchmarking (`bench-harness`)
 
-#### Measured Production Footprint
-
-| Metric | Python Script | Native C-Modules (`.so`) |
-| :--- | :--- | :--- |
-| **Execution Path** | Bytecode eval loop | Native compiled C machine code |
-| **Idle RAM (RSS)** | ~69 MB | **~35–45 MB** |
-| **Peak RAM (under load)** | ~72 MB | **~45–50 MB** |
-| **Memory Creep** | < 5 MB/hour | **< 2 MB/hour** |
-| **Active OS Threads** | 2 | 2 |
-| **Open FDs** | 28 | 28 |
-
-#### Compiling Native C-Extension Modules
+Run a zero-token statistical soak test against the built-in `mock-upstream`:
 
 ```bash
-# Compile proxy modules to native .so shared libraries
-./start.sh build
-
-# Restart proxy (automatically prioritizes compiled .so modules)
-./start.sh proxy restart
-```
-
-#### Benchmarking & Profiling Tool (`benchmark_monitor.py`)
-
-A standalone profiler is included in `scripts/benchmark_monitor.py` to sample real-time RSS memory, CPU%, threads, open sockets, and response latencies:
-
-```bash
-# Profile current proxy for 30 minutes
-python scripts/benchmark_monitor.py record --output baseline.csv --duration 1800
-
-# Compare two benchmark recordings
-python scripts/benchmark_monitor.py compare baseline.csv native.csv
+# 30-minute soak test (1800s measurement + 120s warmup)
+cargo run --release -p bench-harness -- soak --duration 1800 --warmup 120 --concurrency 12 --output-dir target/bench_results
 ```
 

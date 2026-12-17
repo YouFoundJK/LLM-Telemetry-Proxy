@@ -19,7 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 from dashboard.server import create_app, get_db, get_db_fingerprint, get_resolved_model
-from proxy.llm_telemetry_proxy import init_db
+from dashboard.repo_paths import init_db
 
 
 class TestBulkRetrievalAndIndexes(unittest.TestCase):
@@ -233,10 +233,9 @@ class TestBulkApiEndpoint(AioHTTPTestCase):
 
     def test_format_time_remaining(self):
         """Test time remaining format helper across minute/hour boundaries."""
-        from proxy.llm_telemetry_proxy import format_time_remaining as proxy_format
         from dashboard.proxy_manager import format_time_remaining as mgr_format
 
-        for fn in (proxy_format, mgr_format):
+        for fn in (mgr_format,):
             self.assertEqual(fn(0), "0m")
             self.assertEqual(fn(-10), "0m")
             self.assertEqual(fn(30), "< 1m")
@@ -256,26 +255,41 @@ class TestBulkApiEndpoint(AioHTTPTestCase):
         self.assertEqual(parse_token_limit("480000000"), 480_000_000)
         self.assertEqual(parse_token_limit(None, default=480_000_000), 480_000_000)
 
-    def test_rolling_token_budget_persists_without_import_clobber(self):
-        """Importing/instantiating with daily_limit=None must preserve token_budget.json daily_limit."""
+    def test_persisted_token_budget_preserves_custom_limits(self):
+        """Persisting and reading token_budget.json must preserve custom limits (including 0) and recent_usage."""
         import json
         import tempfile
         from pathlib import Path
-        from proxy.telemetry_db import RollingTokenBudget
+        from unittest.mock import patch
+        from dashboard import proxy_manager
 
         with tempfile.TemporaryDirectory() as td:
-            sf = Path(td) / "token_budget.json"
-            sf.write_text(json.dumps({"daily_limit": 950_000_000, "recent_usage": []}), encoding="utf-8")
+            data_dir = Path(td)
+            sf = data_dir / "token_budget.json"
+            now_ts = time.time()
+            sf.write_text(
+                json.dumps({
+                    "daily_limit": 950_000_000,
+                    "total_used": 1234,
+                    "recent_usage": [{"ts": now_ts, "tokens": 1234}],
+                }),
+                encoding="utf-8",
+            )
 
-            # Simulated dashboard import / wake (persist_on_init=False, daily_limit=None)
-            wake_budget = RollingTokenBudget(daily_limit=None, db_path=Path(td) / "missing.db", state_file=sf, persist_on_init=False)
-            self.assertEqual(wake_budget.daily_limit, 950_000_000)
-            on_disk = json.loads(sf.read_text(encoding="utf-8"))
-            self.assertEqual(on_disk["daily_limit"], 950_000_000)
+            with patch.object(proxy_manager, "get_data_dir", return_value=data_dir):
+                budget = proxy_manager.get_persisted_token_budget()
+                self.assertEqual(budget["daily_limit"], 950_000_000)
+                self.assertEqual(budget["total_used"], 1234)
 
-            wake_budget.set_daily_limit(1_200_000_000)
-            reloaded = RollingTokenBudget(daily_limit=None, db_path=Path(td) / "missing.db", state_file=sf)
-            self.assertEqual(reloaded.daily_limit, 1_200_000_000)
+                self.assertTrue(proxy_manager.persist_daily_token_limit_file(0))
+                budget_zero = proxy_manager.get_persisted_token_budget()
+                self.assertEqual(budget_zero["daily_limit"], 0)
+                on_disk = json.loads(sf.read_text(encoding="utf-8"))
+                self.assertEqual(on_disk["daily_limit"], 0)
+                self.assertEqual(on_disk["recent_usage"], [{"ts": now_ts, "tokens": 1234}])
+
+                self.assertTrue(proxy_manager.persist_daily_token_limit_file(1_200_000_000))
+                self.assertEqual(proxy_manager.get_persisted_token_budget()["daily_limit"], 1_200_000_000)
 
     def test_timestamp_normalization_and_case_insensitive_model_filter(self):
         """Query timestamp normalization and model filter expansion must handle Rust +00:00 and mixed case."""

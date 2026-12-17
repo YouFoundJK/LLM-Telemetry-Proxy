@@ -91,17 +91,18 @@ fn resolve_repo_root() -> PathBuf {
     }
     if let Ok(cwd) = std::env::current_dir() {
         for anc in cwd.ancestors() {
-            if anc.join("proxy").join("llm_telemetry_proxy.py").is_file() {
-                return anc.to_path_buf();
-            }
-            if anc.join("proxy").is_dir() && (anc.join("dashboard").is_dir() || anc.join("data").is_dir()) {
+            if (anc.join("Cargo.toml").is_file() && anc.join("crates").is_dir())
+                || anc.join("dashboard").join("server.py").is_file()
+            {
                 return anc.to_path_buf();
             }
         }
     }
     if let Ok(exe) = std::env::current_exe() {
         for anc in exe.ancestors() {
-            if anc.join("proxy").join("llm_telemetry_proxy.py").is_file() {
+            if (anc.join("Cargo.toml").is_file() && anc.join("crates").is_dir())
+                || anc.join("dashboard").join("server.py").is_file()
+            {
                 return anc.to_path_buf();
             }
         }

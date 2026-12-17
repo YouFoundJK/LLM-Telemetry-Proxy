@@ -7,7 +7,7 @@ Type=simple
 User=ubuntu
 WorkingDirectory=/home/ubuntu/server/llm_proxy
 Environment=LLM_PROXY_REPO_ROOT=/home/ubuntu/server/llm_proxy
-ExecStart=/home/ubuntu/server/llm_proxy/RUST/target/release/llm-proxy --host 0.0.0.0 --port 9090 --dash-port 9118 --dash-idle-secs 600
+ExecStart=/home/ubuntu/server/llm_proxy/target/release/llm-proxy --host 0.0.0.0 --port 9090 --dash-port 9118 --dash-idle-secs 600
 Restart=always
 RestartSec=3
 KillSignal=SIGTERM

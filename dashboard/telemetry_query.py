@@ -3,28 +3,30 @@
 LLM Telemetry Query CLI — read data from the telemetry proxy's SQLite DB.
 
 Usage:
-    python3 llm_telemetry_query.py                    # 24h summary per model
-    python3 llm_telemetry_query.py --recent 10        # last 10 calls
-    python3 llm_telemetry_query.py --model glm-5.2    # filter by model
-    python3 llm_telemetry_query.py --correlation      # RTT vs server load
-    python3 llm_telemetry_query.py --since 1h         # last 1 hour
-    python3 llm_telemetry_query.py --raw              # raw JSON output
+    python3 dashboard/telemetry_query.py                    # 24h summary per model
+    python3 dashboard/telemetry_query.py --recent 10        # last 10 calls
+    python3 dashboard/telemetry_query.py --model glm-5.2    # filter by model
+    python3 dashboard/telemetry_query.py --correlation      # RTT vs server load
+    python3 dashboard/telemetry_query.py --since 1h         # last 1 hour
+    python3 dashboard/telemetry_query.py --raw              # raw JSON output
 """
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
-DB_PATH = Path(__file__).resolve().parent.parent / "data" / "llm_telemetry.db"
+_env_db = os.environ.get("TELEMETRY_DB_PATH")
+DB_PATH = Path(_env_db) if _env_db else (Path(__file__).resolve().parent.parent / "data" / "llm_telemetry.db")
 
 
 def get_conn():
     if not DB_PATH.exists():
         print(f"DB not found: {DB_PATH}", file=sys.stderr)
-        print("Start the proxy first: python3 proxy/llm_telemetry_proxy.py", file=sys.stderr)
+        print("Start the proxy first: ./start.sh start", file=sys.stderr)
         sys.exit(1)
     conn = sqlite3.connect(str(DB_PATH))
     conn.row_factory = sqlite3.Row

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Central repository path resolution helper for LLM Telemetry Proxy.
-Works seamlessly across standard Python execution and Nuitka standalone binary executions.
+Central repository path resolution, SQLite schema initialization, and model mapping helpers
+for the on-demand Dashboard and short-lived maintenance tools.
 """
 
 import json
@@ -14,64 +14,36 @@ from typing import Any, Optional, Tuple
 
 
 def resolve_repo_root(start_file: Optional[Path] = None) -> Path:
-    """Accurately locate the repository root under Python and Nuitka standalone binary execution."""
-    # 1. Environment variable override from dashboard.sh / start.sh
+    """Locate the repository root across direct execution and dashboard/ imports."""
     for env_key in ("LLM_PROXY_REPO_ROOT", "REPO_ROOT"):
         val = os.environ.get(env_key)
         if val and Path(val).is_dir():
             return Path(val).resolve()
 
-    # 2. Check parents of start_file for repository indicators
     start = (start_file or Path(__file__)).resolve()
     for p in [start.parent] + list(start.parents):
-        if (p / "proxy" / "llm_telemetry_proxy.py").is_file():
-            return p
-        if (p / "proxy").is_dir() and ((p / "dashboard").is_dir() or (p / "data").is_dir()):
+        if ((p / "Cargo.toml").is_file() and (p / "crates").is_dir()) or (
+            p / "dashboard" / "server.py"
+        ).is_file():
             return p
 
-    # 3. Check current working directory
     try:
         cwd = Path.cwd().resolve()
         for p in [cwd] + list(cwd.parents):
-            if (p / "proxy" / "llm_telemetry_proxy.py").is_file():
-                return p
-            if (p / "proxy").is_dir() and ((p / "dashboard").is_dir() or (p / "data").is_dir()):
+            if ((p / "Cargo.toml").is_file() and (p / "crates").is_dir()) or (
+                p / "dashboard" / "server.py"
+            ).is_file():
                 return p
     except Exception:
         pass
 
-    # 4. Fallback for Nuitka standalone directories (dist/<name>.dist/<name>.bin or dist/<name>.bin)
     p = start.parent
-    if p.name.endswith(".dist"):
-        return p.parent.parent
-    if p.name == "dist":
+    if p.name == "dashboard":
         return p.parent
     return p.parent
 
 
 REPO_ROOT = resolve_repo_root()
-DIST_DIR = REPO_ROOT / "dist"
-DIST_MODULES_DIR = DIST_DIR / "modules"
-
-
-def setup_native_modules_path() -> bool:
-    """
-    Conditionally configure sys.path to load pre-compiled native C-extension modules
-    from dist/modules if they exist and native execution is not explicitly disabled.
-
-    Respects USE_NATIVE_BINARY=0 or USE_NATIVE_MODULES=0 to guarantee pure Python execution.
-    Returns True if dist/modules was added to sys.path, False otherwise.
-    """
-    for env_key in ("USE_NATIVE_BINARY", "USE_NATIVE_MODULES", "LLM_PROXY_NATIVE"):
-        if os.environ.get(env_key, "").strip() == "0":
-            return False
-
-    if DIST_MODULES_DIR.is_dir():
-        dist_mod_str = str(DIST_MODULES_DIR)
-        if dist_mod_str not in sys.path:
-            sys.path.insert(0, dist_mod_str)
-        return True
-    return False
 
 
 # ── Shared Telemetry Schema & Model Mapping Helpers ──────────────────────────
@@ -83,6 +55,18 @@ OPTIONAL_TELEMETRY_COLUMNS: Tuple[Tuple[str, str, Optional[str]], ...] = (
     ("retries_attempted", "INTEGER", "0"),
     ("absorbed_429", "INTEGER", "0"),
 )
+
+
+def _configure_db_pragmas(conn: sqlite3.Connection) -> None:
+    """Apply SQLite PRAGMAs for concurrent WAL mode and memory tuning."""
+    try:
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
+        conn.execute("PRAGMA temp_store = MEMORY;")
+        conn.execute("PRAGMA cache_size = -32000;")
+        conn.execute("PRAGMA busy_timeout = 5000;")
+    except Exception:
+        pass
 
 
 def ensure_optional_columns(conn: sqlite3.Connection, table: str) -> None:
@@ -118,6 +102,89 @@ def ensure_telemetry_meta(conn: sqlite3.Connection) -> None:
         conn.execute(
             "INSERT OR IGNORE INTO _telemetry_meta (key, value) VALUES ('compaction_version', '1')"
         )
+
+
+def init_db(db_path: Optional[Path | str] = None) -> None:
+    """Initialize SQLite telemetry tables and composite indexes if missing."""
+    if db_path is not None:
+        target = Path(db_path)
+    else:
+        env_db = os.environ.get("TELEMETRY_DB_PATH")
+        target = Path(env_db) if env_db else (REPO_ROOT / "data" / "llm_telemetry.db")
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists() and target.stat().st_size == 0:
+        try:
+            target.unlink()
+        except OSError:
+            pass
+
+    conn = sqlite3.connect(str(target), timeout=10.0)
+    _configure_db_pragmas(conn)
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS api_calls (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp     TEXT    NOT NULL,
+            model         TEXT,
+            endpoint      TEXT,
+            input_tokens  INTEGER,
+            output_tokens INTEGER,
+            ttfb_ms       REAL,
+            total_ms      REAL,
+            tokens_per_s  REAL,
+            server_running REAL,
+            server_tok_s  REAL,
+            server_model  TEXT,
+            status_code   INTEGER,
+            error         TEXT,
+            call_type     TEXT DEFAULT 'chat',
+            calls_count   INTEGER DEFAULT 1,
+            route_name    TEXT,
+            upstream_url  TEXT,
+            retries_attempted INTEGER DEFAULT 0,
+            absorbed_429  INTEGER DEFAULT 0
+        )
+        """
+    )
+    ensure_optional_columns(conn, "api_calls")
+
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS proxy_calls (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp     TEXT    NOT NULL,
+            endpoint      TEXT,
+            method        TEXT,
+            call_type     TEXT,
+            model         TEXT,
+            status_code   INTEGER,
+            error         TEXT,
+            logged        INTEGER DEFAULT 0,
+            ttfb_ms       REAL,
+            total_ms      REAL,
+            calls_count   INTEGER DEFAULT 1,
+            route_name    TEXT,
+            upstream_url  TEXT,
+            retries_attempted INTEGER DEFAULT 0,
+            absorbed_429  INTEGER DEFAULT 0
+        )
+        """
+    )
+    ensure_optional_columns(conn, "proxy_calls")
+
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_ts ON api_calls(timestamp)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_model ON api_calls(model)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_type ON api_calls(call_type)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_api_calls_ts_id ON api_calls(timestamp DESC, id DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_api_calls_model_ts ON api_calls(model, timestamp DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_proxy_ts ON proxy_calls(timestamp)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_proxy_calls_ts_id ON proxy_calls(timestamp DESC, id DESC)")
+
+    ensure_telemetry_meta(conn)
+
+    conn.commit()
+    conn.close()
 
 
 def find_model_mapping_path(repo_root: Optional[Path] = None) -> Optional[Path]:
