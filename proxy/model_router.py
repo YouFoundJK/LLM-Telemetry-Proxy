@@ -1103,7 +1103,9 @@ class ModelRouter:
         # 2. If no custom rules matched, fall back to default rule if enabled and not excluded
         if not matches:
             def_rule = self.default_rule
-            if def_rule and def_rule.enabled and def_rule.matches(clean_name):
+            # Model-less calls (e.g. /v1/models, /props) carry no model name: route them to the
+            # enabled default upstream instead of running them through pattern matching.
+            if def_rule and def_rule.enabled and (not clean_name or def_rule.matches(clean_name)):
                 matches.append(self._rule_to_result(def_rule))
 
         return matches

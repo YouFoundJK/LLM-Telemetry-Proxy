@@ -572,7 +572,24 @@ async def handle_proxy(request: web.Request) -> web.StreamResponse:
 async def _simple_forward(request, path, method):
     """Forward non-inference calls (model list, props, etc.) without logging to api_calls."""
     route_candidates = _model_router.resolve_chain(None)
+    if not route_candidates:
+        _tlog_fn(f"[telemetry] [ROUTE REJECTED] path={path} method={method} - no active route for non-inference call (default upstream is disabled/frozen or excluded)")
+        return web.json_response({
+            "error": {
+                "message": "No active route available for this request. Default upstream is disabled/frozen or excluded.",
+                "type": "no_active_route",
+                "code": "no_active_route"
+            }
+        }, status=503)
     admit_route, admit_limiter, admit_already_acquired = await _model_router.select_admission_route(route_candidates)
+    if not admit_route:
+        _tlog_fn(f"[telemetry] [CAPACITY REJECTED] path={path} method={method} - all candidate routes at capacity")
+        return web.json_response({
+            "error": {
+                "message": "No available route capacity for this request.",
+                "type": "no_capacity"
+            }
+        }, status=503)
     route_sequence = [admit_route] + [r for r in route_candidates if r.route_id != admit_route.route_id]
 
     raw_headers = {k: v for k, v in request.headers.items() if k.lower() != "host"}

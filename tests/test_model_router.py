@@ -581,6 +581,10 @@ class TestModelRouterEndToEnd(AioHTTPTestCase):
             })
         self.default_upstream_app.router.add_post("/v1/chat/completions", handle_default)
         self.default_upstream_app.router.add_post("/chat/completions", handle_default)
+        async def handle_default_models(request):
+            self.default_requests.append({"body": {}, "auth": request.headers.get("Authorization", ""), "path": request.path})
+            return web.json_response({"object": "list", "data": [{"id": "mock-model", "object": "model"}]})
+        self.default_upstream_app.router.add_get("/v1/models", handle_default_models)
 
         self.mock_default_server = TestServer(self.default_upstream_app)
         await self.mock_default_server.start_server()
@@ -640,6 +644,29 @@ class TestModelRouterEndToEnd(AioHTTPTestCase):
 
     async def get_application(self):
         return proxy_mod.create_app()
+
+    async def test_models_list_without_model_routes_to_default(self):
+        """GET /v1/models carries no model name; it must reach the default upstream instead of crashing."""
+        resp = await self.client.get("/v1/models")
+        self.assertEqual(resp.status, 200)
+        data = await resp.json()
+        self.assertEqual(data["data"][0]["id"], "mock-model")
+        self.assertEqual(self.default_requests[-1]["path"], "/v1/models")
+
+    async def test_models_list_returns_503_when_default_disabled(self):
+        """With the default upstream disabled, model-less calls must return a clean 503 no_active_route."""
+        proxy_mod._model_router.update_from_dict({
+            "default_route": {
+                "name": "Default Mock Upstream",
+                "upstream_url": str(self.mock_default_server.make_url("/v1")),
+                "enabled": False,
+            },
+            "routes": [],
+        })
+        resp = await self.client.get("/v1/models")
+        self.assertEqual(resp.status, 503)
+        data = await resp.json()
+        self.assertEqual(data["error"]["type"], "no_active_route")
 
     async def test_dynamic_dispatch_to_openrouter(self):
         """Request for stealth/ox-alpha must route to OpenRouter with client's incoming Bearer key untouched."""
