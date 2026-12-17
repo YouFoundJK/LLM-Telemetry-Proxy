@@ -1,0 +1,9 @@
+/target/
+/bench_results/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.log
+*.pid
+*.csv
