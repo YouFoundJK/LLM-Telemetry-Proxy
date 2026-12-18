@@ -1182,7 +1182,10 @@
 </span></code></pre></div>
 <h3 id="3-build-native-rust-binary">3. Build Native Rust Binary</h3>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a>./start.sh<span class="w"> </span>build
-</span><span id="__span-9-2"><a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a><span class="c1"># or directly: RUSTFLAGS="-C target-cpu=native" cargo build --release -p llm-proxy</span>
+</span><span id="__span-9-2"><a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a><span class="c1"># Optional: include 10-minute RAM &amp; allocator telemetry logging (--features mem-prof):</span>
+</span><span id="__span-9-3"><a id="__codelineno-9-3" name="__codelineno-9-3" href="#__codelineno-9-3"></a>./start.sh<span class="w"> </span>build<span class="w"> </span>--mem-prof
+</span><span id="__span-9-4"><a id="__codelineno-9-4" name="__codelineno-9-4" href="#__codelineno-9-4"></a><span class="c1"># Custom interval override at runtime (seconds, 0 disables):</span>
+</span><span id="__span-9-5"><a id="__codelineno-9-5" name="__codelineno-9-5" href="#__codelineno-9-5"></a><span class="c1">#   target/release/llm-proxy --mem-log-secs 600</span>
 </span></code></pre></div>
 <h3 id="4-start-supervise-startsh-or-systemd">4. Start &amp; Supervise (<code>./start.sh</code> or <code>systemd</code>)</h3>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-10-1"><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a>./start.sh<span class="w"> </span>start
