@@ -109,7 +109,7 @@ pub enum MappingTarget {
     Dated(BTreeMap<String, String>),
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ModelMapping {
     path: Option<PathBuf>,
     last_mtime: Option<SystemTime>,

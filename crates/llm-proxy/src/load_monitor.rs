@@ -34,6 +34,10 @@ impl ServerLoadMonitor {
             .timeout(Duration::from_secs(3))
             .build()
             .unwrap_or_else(|_| Client::new());
+        Self::with_client(status_url, mapping, client)
+    }
+
+    pub fn with_client(status_url: Option<String>, mapping: ModelMapping, client: Client) -> Arc<Self> {
         Arc::new(Self {
             status_url: status_url.unwrap_or_else(|| DEFAULT_STATUS_API.to_string()),
             client,
@@ -43,6 +47,10 @@ impl ServerLoadMonitor {
             }),
             mapping: parking_lot::RwLock::new(mapping),
         })
+    }
+
+    pub fn cached_models_count(&self) -> usize {
+        self.cache.try_lock().map(|g| g.data.len()).unwrap_or(0)
     }
 
     pub fn update_mapping(&self, mapping: ModelMapping) {
@@ -76,7 +84,13 @@ impl ServerLoadMonitor {
             }
         }
 
-        let resp = self.client.get(&self.status_url).send().await.ok()?;
+        let resp = self
+            .client
+            .get(&self.status_url)
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+            .ok()?;
         let raw: Value = resp.json().await.ok()?;
         let items = raw.as_array()?;
 

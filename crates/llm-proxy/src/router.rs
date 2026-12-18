@@ -1302,6 +1302,35 @@ impl ModelRouter {
         Arc::clone(&self.inner.read().default_rule.limiter)
     }
 
+    pub fn memory_counts(&self) -> (usize, usize, usize) {
+        let guard = self.inner.read();
+        let routes_cnt = 1 + guard.rules.len();
+        let rr_keys = guard.rr_counters.len();
+        let unsupported = guard.default_rule.circuit.unsupported_models_count()
+            + guard
+                .rules
+                .iter()
+                .map(|r| r.circuit.unsupported_models_count())
+                .sum::<usize>();
+        (routes_cnt, rr_keys, unsupported)
+    }
+
+    pub fn aggregate_limiter_counts(&self) -> (usize, usize, u64) {
+        let guard = self.inner.read();
+        let mut active = 0usize;
+        let mut queued = 0usize;
+        let mut admitted = 0u64;
+        for rule in std::iter::once(&guard.default_rule)
+            .chain(guard.rules.iter().filter(|r| !r.is_default && r.id != "default"))
+        {
+            let st = rule.limiter.get_stats();
+            active += st.active;
+            queued += st.queued;
+            admitted += st.total_admitted;
+        }
+        (active, queued, admitted)
+    }
+
     pub fn get_rule_live(&self, route_id: &str, mask_keys: bool) -> Option<RouteLiveDto> {
         let guard = self.inner.read();
         if route_id == "default" || guard.default_rule.id == route_id {

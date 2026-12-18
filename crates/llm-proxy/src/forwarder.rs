@@ -79,12 +79,12 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> R
     }
 
     let (mut meta, mut payload_val) = extract_request_meta(&body_bytes);
-    let mut forward_body = body_bytes.clone();
+    let mut forward_body = body_bytes;
 
     if let Some(Value::Object(ref mut obj)) = payload_val {
         if meta.is_stream && !meta.has_stream_options {
             obj.insert("stream_options".to_string(), json!({"include_usage": true}));
-            if let Ok(new_bytes) = serde_json::to_vec(&Value::Object(obj.clone())) {
+            if let Ok(new_bytes) = serde_json::to_vec(obj) {
                 forward_body = Bytes::from(new_bytes);
                 meta.has_stream_options = true;
             }
@@ -206,10 +206,10 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> R
             (None, None, None)
         };
 
-        let mut route_payload = payload_val.clone();
+        let mut route_payload: Option<Value> = None;
         let mut route_body = forward_body.clone();
         let mut applied_rewrites: Vec<RewriteRule> = Vec::new();
-        if let (Some(ref pval), Some(ref rw)) = (&route_payload, &route_res.rewriter) {
+        if let (Some(ref pval), Some(ref rw)) = (&payload_val, &route_res.rewriter) {
             if let Some((new_val, fired)) = rw.apply(pval, model.as_deref()) {
                 if let Ok(bytes) = serde_json::to_vec(&new_val) {
                     route_payload = Some(new_val);
@@ -329,7 +329,11 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> R
                             path: path.clone(),
                             method: method.as_str().to_string(),
                             call_type,
-                            payload: payload_val.clone(),
+                            payload: if state.raw_inspector.is_enabled() {
+                                payload_val.clone()
+                            } else {
+                                None
+                            },
                             req_headers: req_headers.clone(),
                             client_ip: client_ip.clone(),
                             req_seq,
@@ -494,7 +498,8 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> R
                         }
 
                         if (400..500).contains(&status_u16) {
-                            if let Some(ref rpayload) = route_payload {
+                            let active_payload = route_payload.as_ref().or(payload_val.as_ref());
+                            if let Some(rpayload) = active_payload {
                                 if let Some(perr) = classify_upstream_error(
                                     Some(status_u16),
                                     resp_json.as_ref(),

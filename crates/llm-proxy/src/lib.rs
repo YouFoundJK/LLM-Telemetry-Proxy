@@ -1,3 +1,4 @@
+pub mod allocator;
 pub mod auth;
 pub mod budget;
 pub mod circuit;

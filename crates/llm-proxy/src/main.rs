@@ -78,6 +78,10 @@ struct Cli {
 
     #[arg(long, default_value_t = false)]
     no_dash_gate: bool,
+
+    /// Periodic memory telemetry log interval in seconds when built with `--features mem-prof` (0 to disable)
+    #[arg(long)]
+    mem_log_secs: Option<u64>,
 }
 
 fn resolve_repo_root() -> PathBuf {
@@ -122,9 +126,23 @@ fn resolve_env_path(cli_env: Option<PathBuf>, routes_path: &Path) -> Option<Path
     default_env_path_for(Some(routes_path))
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    llm_proxy::allocator::configure_low_rss_allocator();
     let cli = Cli::parse();
+    let worker_threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(2);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .max_blocking_threads(4)
+        .thread_keep_alive(Duration::from_secs(86_400))
+        .enable_all()
+        .build()
+        .expect("Failed building Tokio runtime");
+    runtime.block_on(async_main(cli));
+}
+
+async fn async_main(cli: Cli) {
     let repo_root = resolve_repo_root();
     let data_dir = repo_root.join("data");
 
@@ -188,12 +206,6 @@ async fn main() {
     let db_writer = Arc::new(
         TelemetryDbWriter::start(&db_path).expect("Failed starting SQLite telemetry writer"),
     );
-    let mapping = ModelMapping::load_from_repo(&repo_root);
-    let load_monitor = ServerLoadMonitor::new(
-        cli.status_api.clone(),
-        ModelMapping::load_from_repo(&repo_root),
-    );
-
     let http_client = Client::builder()
         .pool_max_idle_per_host(20)
         .pool_idle_timeout(Duration::from_secs(60))
@@ -201,6 +213,13 @@ async fn main() {
         .tcp_keepalive(Duration::from_secs(30))
         .build()
         .expect("Failed building reqwest client");
+
+    let mapping = ModelMapping::load_from_repo(&repo_root);
+    let load_monitor = ServerLoadMonitor::with_client(
+        cli.status_api.clone(),
+        mapping.clone(),
+        http_client.clone(),
+    );
 
     let raw_inspector = RawInspector::new(raw_logger_file, repo_root.clone(), Arc::clone(&scrubber));
     let default_upstream = router.default_upstream_url();
@@ -220,10 +239,19 @@ async fn main() {
         repo_root.clone(),
     );
 
+    let mem_prof_tag = if cfg!(feature = "mem-prof") {
+        " + mem-prof"
+    } else {
+        ""
+    };
     logger.tlog(&format!(
-        "[telemetry] Rust Proxy starting on {}:{} (mimalloc + rustls + rusqlite WAL)",
+        "[telemetry] Rust Proxy starting on {}:{} (mimalloc no-thp{mem_prof_tag} + rustls + rusqlite WAL)",
         cli.host, cli.port
     ));
+    #[cfg(not(feature = "mem-prof"))]
+    if cli.mem_log_secs.is_some() {
+        logger.tlog("[mem-prof] Note: --mem-log-secs was passed, but binary was built without '--features mem-prof' (rebuild via './start.sh build --mem-prof').");
+    }
     logger.tlog(&format!("[telemetry] Default route upstream: {default_upstream}"));
     logger.tlog(&format!(
         "[telemetry] Proxy access auth: {}",
@@ -313,8 +341,37 @@ async fn main() {
         dash_gate_ref = Some(gate);
     }
 
+    #[cfg(feature = "mem-prof")]
+    let mem_prof_tx = {
+        let interval_secs = cli
+            .mem_log_secs
+            .or_else(|| {
+                std::env::var("LLM_PROXY_MEM_LOG_SECS")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+            })
+            .unwrap_or(600);
+        llm_proxy::allocator::log_memory_snapshot(&state, "startup");
+        if interval_secs > 0 {
+            let (tx, rx) = oneshot::channel::<()>();
+            llm_proxy::allocator::spawn_memory_profiler(Arc::clone(&state), interval_secs, rx);
+            logger.tlog(&format!(
+                "[mem-prof] Periodic memory profiler enabled (interval={}s)",
+                interval_secs
+            ));
+            Some(tx)
+        } else {
+            None
+        }
+    };
+
     wait_for_shutdown_signal().await;
     logger.tlog("[telemetry] Shutdown signal received; flushing telemetry and stopping...");
+
+    #[cfg(feature = "mem-prof")]
+    if let Some(tx) = mem_prof_tx {
+        let _ = tx.send(());
+    }
 
     if let Some(tx) = dash_server_tx {
         let _ = tx.send(());

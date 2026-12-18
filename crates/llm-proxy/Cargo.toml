@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+mem-prof = []
+
 [dependencies]
 proxy-types.workspace = true
 axum.workspace = true
@@ -25,6 +29,8 @@ uuid.workspace = true
 clap.workspace = true
 rand.workspace = true
 mimalloc.workspace = true
+libmimalloc-sys.workspace = true
+libc.workspace = true
 http.workspace = true
 pin-project-lite.workspace = true
 

@@ -290,6 +290,10 @@ impl RollingTokenBudget {
         self.inner.lock().daily_limit
     }
 
+    pub fn bucket_count(&self) -> usize {
+        self.inner.lock().usage.len()
+    }
+
     pub fn set_daily_limit(&self, new_limit: u64) -> BudgetStatusDto {
         let status = {
             let mut guard = self.inner.lock();

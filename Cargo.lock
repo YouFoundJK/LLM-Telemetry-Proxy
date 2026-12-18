@@ -820,6 +820,8 @@ dependencies = [
  "clap",
  "futures-util",
  "http",
+ "libc",
+ "libmimalloc-sys",
  "mimalloc",
  "mock-upstream",
  "parking_lot",

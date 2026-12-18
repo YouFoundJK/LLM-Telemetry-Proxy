@@ -280,6 +280,10 @@ impl CircuitBreaker {
     pub fn clear_unsupported_models(&self) {
         self.inner.lock().unsupported_models.clear();
     }
+
+    pub fn unsupported_models_count(&self) -> usize {
+        self.inner.lock().unsupported_models.len()
+    }
 }
 
 fn safe_duration_secs(secs: f64) -> Duration {

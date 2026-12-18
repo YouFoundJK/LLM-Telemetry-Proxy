@@ -138,7 +138,10 @@ pip install -r requirements.txt
 
 ```bash
 ./start.sh build
-# or directly: RUSTFLAGS="-C target-cpu=native" cargo build --release -p llm-proxy
+# Optional: include 10-minute RAM & allocator telemetry logging (--features mem-prof):
+./start.sh build --mem-prof
+# Custom interval override at runtime (seconds, 0 disables):
+#   target/release/llm-proxy --mem-log-secs 600
 ```
 
 ### 4. Start & Supervise (`./start.sh` or `systemd`)

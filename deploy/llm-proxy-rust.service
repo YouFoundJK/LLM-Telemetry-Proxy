@@ -7,6 +7,7 @@ Type=simple
 User=ubuntu
 WorkingDirectory=/home/ubuntu/server/llm_proxy
 Environment=LLM_PROXY_REPO_ROOT=/home/ubuntu/server/llm_proxy
+Environment="MIMALLOC_ALLOW_THP=0" "MIMALLOC_ARENA_EAGER_COMMIT=0" "MIMALLOC_ARENA_RESERVE=64MiB" "MIMALLOC_MINIMAL_PURGE_SIZE=64KiB" "MIMALLOC_PURGE_DELAY=10" "MIMALLOC_PAGE_FULL_RETAIN=0" "MIMALLOC_PAGE_RECLAIM_ON_FREE=1"
 ExecStart=/home/ubuntu/server/llm_proxy/target/release/llm-proxy --host 0.0.0.0 --port 9090 --dash-port 9118 --dash-idle-secs 600
 Restart=always
 RestartSec=3

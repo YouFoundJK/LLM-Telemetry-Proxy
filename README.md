@@ -153,8 +153,11 @@ sudo apt-get update && sudo apt-get install -y build-essential
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 source "$HOME/.cargo/env"
 
-# 2. Build native release binary (-C target-cpu=native)
+# Build native Rust release binary (-C target-cpu=native)
 ./start.sh build
+
+# Optional: build with 10-minute RAM & allocator telemetry profiler in data/proxy.log
+./start.sh build --mem-prof
 
 # 3. Run directly via ./start.sh OR install systemd service:
 sudo cp deploy/llm-proxy-rust.service /etc/systemd/system/

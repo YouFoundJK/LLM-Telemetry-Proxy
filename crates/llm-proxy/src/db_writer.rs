@@ -8,7 +8,7 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 const MAX_BATCH_SIZE: usize = 64;
-const DB_CHANNEL_CAPACITY: usize = 8192;
+const DB_CHANNEL_CAPACITY: usize = 512;
 
 pub enum DbEvent {
     ApiCall(ApiCallRecord),

@@ -59,6 +59,7 @@ PROXY_PID_FILE="$DATA_DIR/.proxy.pid"
 DASHBOARD_PID_FILE="$DATA_DIR/.dashboard.pid"
 DASHBOARD_PORT_FILE="$DATA_DIR/.dashboard.port"
 ACTIVE_ENGINE_FILE="$DATA_DIR/.active_engine"
+BUILD_FEATURES_FILE="$DATA_DIR/.rust_build_features"
 LOCK_FILE="$DATA_DIR/.start_sh.lock"
 PROXY_LOG_FILE="$DATA_DIR/proxy.log"
 DASHBOARD_LOG_FILE="$DATA_DIR/dashboard.log"
@@ -541,6 +542,7 @@ mode_label() {
 
 rust_needs_build() {
     local force="${1:-false}"
+    local mem_prof="${2:-preserve}"
     if [[ "$force" == true ]]; then
         echo "forced rebuild requested"
         return 0
@@ -548,6 +550,15 @@ rust_needs_build() {
     if [[ ! -x "$RUST_BIN" ]]; then
         echo "release binary not built yet"
         return 0
+    fi
+    if [[ "$mem_prof" == "true" || "$mem_prof" == "false" ]]; then
+        local cur_feats="" want_feats=""
+        [[ -f "$BUILD_FEATURES_FILE" ]] && cur_feats=$(tr -d '[:space:]' < "$BUILD_FEATURES_FILE" 2>/dev/null || true)
+        [[ "$mem_prof" == "true" ]] && want_feats="mem-prof"
+        if [[ "$cur_feats" != "$want_feats" ]]; then
+            echo "Cargo features changed (${want_feats:-default})"
+            return 0
+        fi
     fi
     if [[ -f "$RUST_DIR/Cargo.lock" && "$RUST_DIR/Cargo.lock" -nt "$RUST_BIN" ]]; then
         echo "Cargo.lock updated since last build"
@@ -608,9 +619,19 @@ build_rust_binary() {
     local force="${1:-false}"
     local include_bench="${2:-false}"
     local interactive="${3:-false}"
+    local mem_prof="${4:-preserve}"
+
+    local target_mem_prof=false
+    if [[ "$mem_prof" == "true" ]]; then
+        target_mem_prof=true
+    elif [[ "$mem_prof" == "preserve" ]] && [[ -f "$BUILD_FEATURES_FILE" ]]; then
+        if grep -q "mem-prof" "$BUILD_FEATURES_FILE" 2>/dev/null; then
+            target_mem_prof=true
+        fi
+    fi
 
     local reason=""
-    if ! reason=$(rust_needs_build "$force"); then
+    if ! reason=$(rust_needs_build "$force" "$( [[ "$target_mem_prof" == true ]] && echo true || echo false )"); then
         if [[ "$include_bench" == false ]]; then
             return 0
         fi
@@ -618,11 +639,18 @@ build_rust_binary() {
     fi
 
     ensure_rust_toolchain "$interactive" || return 1
-    info "Building Rust release binary ($reason) for $(uname -m)..."
+    local feat_label=""
+    [[ "$target_mem_prof" == true ]] && feat_label=" [mem-prof]"
+    info "Building Rust release binary${feat_label} ($reason) for $(uname -m)..."
     (
         cd "$RUST_DIR"
         export RUSTFLAGS="${RUSTFLAGS:--C target-cpu=native}"
-        if [[ "$include_bench" == true ]]; then
+        if [[ "$target_mem_prof" == true ]]; then
+            if [[ "$include_bench" == true ]]; then
+                cargo build --release --workspace --bins
+            fi
+            cargo build --release -p llm-proxy --features mem-prof
+        elif [[ "$include_bench" == true ]]; then
             cargo build --release --workspace --bins
         else
             cargo build --release -p llm-proxy
@@ -635,9 +663,15 @@ build_rust_binary() {
         err "Build finished but binary not found at $RUST_BIN"
         return 1
     fi
+    mkdir -p "$DATA_DIR"
+    if [[ "$target_mem_prof" == true ]]; then
+        printf "mem-prof\n" > "$BUILD_FEATURES_FILE"
+    else
+        printf "\n" > "$BUILD_FEATURES_FILE"
+    fi
     local sz
     sz=$(du -h "$RUST_BIN" 2>/dev/null | awk '{print $1}' || echo "?")
-    ok "Built $RUST_BIN ($sz)"
+    ok "Built $RUST_BIN ($sz${feat_label})"
 }
 
 # ── Health & Secrets Probe ───────────────────────────────────────────────────
@@ -907,6 +941,7 @@ start_rust_engine() {
     local with_dash="${1:-true}"
     local allow_replace="${2:-false}"
     local interactive="${3:-false}"
+    local mem_prof="${4:-preserve}"
     local target_mode="rust-full"
     [[ "$with_dash" == false ]] && target_mode="rust-proxy-only"
 
@@ -918,7 +953,7 @@ start_rust_engine() {
         return 1
     fi
 
-    build_rust_binary false false "$interactive" || return 1
+    build_rust_binary false false "$interactive" "$mem_prof" || return 1
 
     mkdir -p "$DATA_DIR"
     local args=(
@@ -941,6 +976,13 @@ start_rust_engine() {
     info "Starting Rust proxy ($target_mode)..."
     (
         cd "$REPO_ROOT"
+        export MIMALLOC_ALLOW_THP="${MIMALLOC_ALLOW_THP:-0}"
+        export MIMALLOC_ARENA_EAGER_COMMIT="${MIMALLOC_ARENA_EAGER_COMMIT:-0}"
+        export MIMALLOC_ARENA_RESERVE="${MIMALLOC_ARENA_RESERVE:-64MiB}"
+        export MIMALLOC_MINIMAL_PURGE_SIZE="${MIMALLOC_MINIMAL_PURGE_SIZE:-64KiB}"
+        export MIMALLOC_PURGE_DELAY="${MIMALLOC_PURGE_DELAY:-10}"
+        export MIMALLOC_PAGE_FULL_RETAIN="${MIMALLOC_PAGE_FULL_RETAIN:-0}"
+        export MIMALLOC_PAGE_RECLAIM_ON_FREE="${MIMALLOC_PAGE_RECLAIM_ON_FREE:-1}"
         nohup "$RUST_BIN" "${args[@]}" >> "$PROXY_LOG_FILE" 2>&1 &
         echo "$!" > "$PROXY_PID_FILE"
     )
@@ -1083,7 +1125,11 @@ print_status() {
         if reason=$(rust_needs_build false); then
             printf "Rust Binary:      %sNeeds rebuild%s (%s)\n" "$C_YELLOW" "$C_RESET" "$reason"
         else
-            printf "Rust Binary:      %sUp-to-date%s (%s)\n" "$C_GREEN" "$C_RESET" "$(du -h "$RUST_BIN" 2>/dev/null | awk '{print $1}' || echo '?')"
+            local feat_note=""
+            if [[ -f "$BUILD_FEATURES_FILE" ]] && grep -q "mem-prof" "$BUILD_FEATURES_FILE" 2>/dev/null; then
+                feat_note=", +mem-prof"
+            fi
+            printf "Rust Binary:      %sUp-to-date%s (%s%s)\n" "$C_GREEN" "$C_RESET" "$(du -h "$RUST_BIN" 2>/dev/null | awk '{print $1}' || echo '?')" "$feat_note"
         fi
     fi
 
@@ -1183,6 +1229,7 @@ run_interactive_menu() {
         echo "  [6] Full Health, Port & Memory Audit"
         echo "  [7] View Recent Logs (proxy / dashboard)"
         echo "  [8] Run Verification Test Suite (Rust + Dashboard)"
+        echo "  [9] Build Rust Binary with 10m Memory Profiler (--mem-prof)"
         echo "  [0] Exit"
         echo ""
         local choice=""
@@ -1248,6 +1295,21 @@ run_interactive_menu() {
             8)
                 run_test_suite all
                 ;;
+            9)
+                acquire_lock
+                build_rust_binary true false true true
+                refresh_runtime_state
+                if (( ${#RUST_PIDS[@]} > 0 )); then
+                    local ans=""
+                    read -r -p "Rust proxy is running. Restart with memory-profiler binary? [Y/n]: " ans || return 0
+                    if [[ ! "$ans" =~ ^[Nn]$ ]]; then
+                        local keep_dash="$RUST_HAS_DASH_GATE"
+                        stop_all_services false
+                        start_rust_engine "$keep_dash" false true true
+                    fi
+                fi
+                return 0
+                ;;
             0|q|Q|exit)
                 return 0
                 ;;
@@ -1275,8 +1337,8 @@ Primary Control:
   ./start.sh restart            Restart currently active engine (auto-rebuilds Rust if needed)
   ./start.sh status             Show unified Process/Port/Memory status
   ./start.sh health             Detailed status + live /health probe + recent logs
-  ./start.sh build [rust] [--force] [--bench]
-                                Build Rust release binary (-C target-cpu=native)
+  ./start.sh build [rust] [--force] [--bench] [--mem-prof]
+                                Build Rust release binary (-C target-cpu=native; --mem-prof logs RAM every 10m)
   ./start.sh switch <target>    Atomically switch to: rust | rust-no-dash | dashboard
   ./start.sh url                Print active dashboard URL & mode
   ./start.sh logs [proxy|dashboard] [lines|-f]
@@ -1295,7 +1357,7 @@ handle_rust_cmd() {
         sub="$1"
         shift
     fi
-    local replace=false no_dash=false force=false bench=false
+    local replace=false no_dash=false force=false bench=false mem_prof="preserve"
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --replace) replace=true ;;
@@ -1303,6 +1365,7 @@ handle_rust_cmd() {
             --with-proxy) ;;
             --force) force=true ;;
             --bench) bench=true ;;
+            --mem-prof) mem_prof=true ;;
             --idle-secs)
                 shift
                 DASH_IDLE_SECS="${1:-$DASH_IDLE_SECS}"
@@ -1321,13 +1384,13 @@ handle_rust_cmd() {
             ;;
         build)
             acquire_lock
-            build_rust_binary "$force" "$bench" false
+            build_rust_binary "$force" "$bench" false "$mem_prof"
             ;;
         start)
             acquire_lock
             local with_dash=true
             [[ "$no_dash" == true ]] && with_dash=false
-            start_rust_engine "$with_dash" "$replace" false
+            start_rust_engine "$with_dash" "$replace" false "$mem_prof"
             ;;
         stop)
             acquire_lock
@@ -1337,7 +1400,7 @@ handle_rust_cmd() {
             acquire_lock
             local with_dash=true
             [[ "$no_dash" == true ]] && with_dash=false
-            start_rust_engine "$with_dash" true false
+            start_rust_engine "$with_dash" true false "$mem_prof"
             ;;
         *)
             err "Unknown rust subcommand: $sub"
@@ -1479,7 +1542,7 @@ main() {
             ;;
         build)
             acquire_lock
-            local force=false bench=false
+            local force=false bench=false mem_prof=false
             if [[ $# -gt 0 && "${1:-}" == "rust" ]]; then
                 shift
             fi
@@ -1487,10 +1550,11 @@ main() {
                 case "$a" in
                     --force) force=true ;;
                     --bench) bench=true ;;
+                    --mem-prof) mem_prof=true ;;
                     *) err "Unknown build option: $a"; exit 1 ;;
                 esac
             done
-            build_rust_binary "$force" "$bench" false
+            build_rust_binary "$force" "$bench" false "$mem_prof"
             ;;
         proxy)
             local psub="${1:-status}"

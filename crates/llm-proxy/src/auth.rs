@@ -208,6 +208,10 @@ impl ProxyAuthenticator {
         }
         count
     }
+
+    pub fn failure_entries_count(&self) -> usize {
+        self.inner.lock().failures.len()
+    }
 }
 
 pub fn strip_proxy_credentials(
