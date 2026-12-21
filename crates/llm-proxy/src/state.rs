@@ -12,6 +12,7 @@ use reqwest::Client;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -169,6 +170,7 @@ pub struct AppState {
     pub db_path: PathBuf,
     pub load_monitor: Arc<ServerLoadMonitor>,
     pub mapping: Arc<RwLock<ModelMapping>>,
+    mapping_last_check_ms: AtomicU64,
     pub http_client: Client,
     pub raw_inspector: Arc<RawInspector>,
     pub logger: Arc<ProxyLogger>,
@@ -202,6 +204,7 @@ impl AppState {
             db_path,
             load_monitor,
             mapping,
+            mapping_last_check_ms: AtomicU64::new(0),
             http_client,
             raw_inspector,
             logger,
@@ -216,9 +219,20 @@ impl AppState {
     }
 
     pub fn canonical_model(&self, raw: Option<&str>) -> String {
-        let mut m = self.mapping.write();
-        m.reload_if_changed();
-        m.resolve(raw, None, "Unknown")
+        let now_ms = (self.started_at.elapsed().as_millis() as u64).saturating_add(1);
+        let last_ms = self.mapping_last_check_ms.load(Ordering::Relaxed);
+        if last_ms == 0 || now_ms.saturating_sub(last_ms) >= 5_000 {
+            let has_path = self.mapping.read().has_path();
+            if has_path {
+                if let Some(mut mw) = self.mapping.try_write() {
+                    self.mapping_last_check_ms.store(now_ms, Ordering::Release);
+                    mw.reload_if_changed();
+                }
+            } else {
+                self.mapping_last_check_ms.store(now_ms, Ordering::Release);
+            }
+        }
+        self.mapping.read().resolve(raw, None, "Unknown")
     }
 
     #[allow(clippy::too_many_arguments)]

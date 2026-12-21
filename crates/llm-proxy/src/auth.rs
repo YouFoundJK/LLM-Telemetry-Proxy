@@ -1,9 +1,10 @@
 use crate::secrets::{global_scrubber, EnvSecretStore, SecretScrubber};
 use http::{HeaderMap, HeaderName, HeaderValue};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use regex::Regex;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
@@ -23,7 +24,7 @@ const ALL_SENSITIVE_AUTH_HEADERS: &[&str] = &[
 ];
 const FAILURE_WINDOW: Duration = Duration::from_secs(600);
 const MAX_FAILURE_ENTRIES: usize = 10_000;
-const RELOAD_INTERVAL: Duration = Duration::from_millis(250);
+const RELOAD_INTERVAL_MS: u64 = 1_000;
 
 static RE_LABEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([A-Za-z0-9_.-]{1,40}):(.+)$").unwrap());
 
@@ -48,18 +49,25 @@ pub fn parse_access_keys(raw: &str, scrubber: &SecretScrubber) -> Vec<(String, V
     out
 }
 
-struct AuthInner {
-    store: EnvSecretStore,
+#[derive(Default)]
+struct AuthSnapshot {
     keys: Vec<(String, Vec<u8>)>,
+}
+
+struct AuthStoreState {
+    store: EnvSecretStore,
     raw_cache: Option<String>,
-    last_check: Option<Instant>,
-    failures: HashMap<String, (u32, Instant)>,
 }
 
 pub struct ProxyAuthenticator {
-    inner: Mutex<AuthInner>,
+    snapshot: RwLock<Arc<AuthSnapshot>>,
+    has_keys: AtomicBool,
+    boot_instant: Instant,
+    last_check_ms: AtomicU64,
+    reload_lock: Mutex<AuthStoreState>,
+    failures: Mutex<HashMap<String, (u32, Instant)>>,
     scrubber: Arc<SecretScrubber>,
-    reload_interval: Duration,
+    reload_interval_ms: u64,
 }
 
 impl ProxyAuthenticator {
@@ -70,71 +78,89 @@ impl ProxyAuthenticator {
     pub fn with_scrubber(env_file: Option<PathBuf>, scrubber: Arc<SecretScrubber>) -> Self {
         let store = EnvSecretStore::with_scrubber(env_file, Arc::clone(&scrubber));
         let auth = Self {
-            inner: Mutex::new(AuthInner {
+            snapshot: RwLock::new(Arc::new(AuthSnapshot::default())),
+            has_keys: AtomicBool::new(false),
+            boot_instant: Instant::now(),
+            last_check_ms: AtomicU64::new(0),
+            reload_lock: Mutex::new(AuthStoreState {
                 store,
-                keys: Vec::new(),
                 raw_cache: None,
-                last_check: None,
-                failures: HashMap::new(),
             }),
+            failures: Mutex::new(HashMap::new()),
             scrubber,
-            reload_interval: RELOAD_INTERVAL,
+            reload_interval_ms: RELOAD_INTERVAL_MS,
         };
         auth.reload_now();
         auth
     }
 
+    fn now_ms(&self) -> u64 {
+        // Offset by +1 so 0 means "never checked".
+        (self.boot_instant.elapsed().as_millis() as u64).saturating_add(1)
+    }
+
     pub fn set_env_file(&self, env_file: Option<PathBuf>) {
-        let mut guard = self.inner.lock();
+        let mut guard = self.reload_lock.lock();
         guard.store = EnvSecretStore::with_scrubber(env_file, Arc::clone(&self.scrubber));
         guard.raw_cache = None;
         self.reload_locked(&mut guard, true);
     }
 
     pub fn reload_now(&self) {
-        let mut guard = self.inner.lock();
+        let mut guard = self.reload_lock.lock();
         self.reload_locked(&mut guard, true);
     }
 
-    fn reload_locked(&self, guard: &mut AuthInner, force: bool) {
-        let now = Instant::now();
+    fn maybe_reload(&self) {
+        let now = self.now_ms();
+        let last = self.last_check_ms.load(Ordering::Relaxed);
+        if last != 0 && now.saturating_sub(last) < self.reload_interval_ms {
+            return;
+        }
+        if let Some(mut guard) = self.reload_lock.try_lock() {
+            self.reload_locked(&mut guard, false);
+        }
+    }
+
+    fn reload_locked(&self, guard: &mut AuthStoreState, force: bool) {
+        let now = self.now_ms();
         if !force {
-            if let Some(last) = guard.last_check {
-                if now.duration_since(last) < self.reload_interval {
-                    return;
-                }
+            let last = self.last_check_ms.load(Ordering::Relaxed);
+            if last != 0 && now.saturating_sub(last) < self.reload_interval_ms {
+                return;
             }
         }
-        guard.last_check = Some(now);
         let raw = guard
             .store
             .get(Some(ACCESS_KEYS_ENV))
             .or_else(|| guard.store.get(Some(ACCESS_KEY_ALIAS_ENV)))
             .unwrap_or_default();
 
-        if guard.raw_cache.as_deref() == Some(raw.as_str()) {
-            return;
+        if guard.raw_cache.as_deref() != Some(raw.as_str()) {
+            guard.raw_cache = Some(raw.clone());
+            let keys = parse_access_keys(&raw, &self.scrubber);
+            let enabled = !keys.is_empty();
+            *self.snapshot.write() = Arc::new(AuthSnapshot { keys });
+            self.has_keys.store(enabled, Ordering::Release);
         }
-        guard.raw_cache = Some(raw.clone());
-        guard.keys = parse_access_keys(&raw, &self.scrubber);
+        self.last_check_ms.store(now, Ordering::Release);
     }
 
     pub fn enabled(&self) -> bool {
-        let mut guard = self.inner.lock();
-        self.reload_locked(&mut guard, false);
-        !guard.keys.is_empty()
+        self.maybe_reload();
+        self.has_keys.load(Ordering::Acquire)
     }
 
     pub fn verify(&self, presented: Option<&str>) -> Option<String> {
         let presented = presented?;
-        let mut guard = self.inner.lock();
-        self.reload_locked(&mut guard, false);
-        if guard.keys.is_empty() {
+        self.maybe_reload();
+        let snap = Arc::clone(&self.snapshot.read());
+        if snap.keys.is_empty() {
             return None;
         }
         let cand = presented.as_bytes();
         let mut matched: Option<String> = None;
-        for (label, key) in &guard.keys {
+        for (label, key) in &snap.keys {
             let len_eq = (cand.len() as u64).ct_eq(&(key.len() as u64));
             let min_len = cand.len().min(key.len());
             let mut pad_cand = [0u8; 256];
@@ -196,21 +222,30 @@ impl ProxyAuthenticator {
     pub fn note_failure(&self, remote: Option<&str>) -> u32 {
         let ip = remote.unwrap_or("?").to_string();
         let now = Instant::now();
-        let mut guard = self.inner.lock();
-        let entry = guard.failures.entry(ip).or_insert((0, now));
+        let mut guard = self.failures.lock();
+        let entry = guard.entry(ip).or_insert((0, now));
         if now.duration_since(entry.1) > FAILURE_WINDOW {
             *entry = (0, now);
         }
         entry.0 = entry.0.saturating_add(1);
         let count = entry.0;
-        if guard.failures.len() > MAX_FAILURE_ENTRIES {
-            guard.failures.clear();
+        if guard.len() > MAX_FAILURE_ENTRIES {
+            guard.clear();
         }
         count
     }
 
+    pub fn prune_expired_failures(&self) {
+        let now = Instant::now();
+        let mut guard = self.failures.lock();
+        guard.retain(|_, (_, ts)| now.duration_since(*ts) <= FAILURE_WINDOW);
+        if guard.capacity() > 64 && guard.len() * 4 < guard.capacity() {
+            guard.shrink_to_fit();
+        }
+    }
+
     pub fn failure_entries_count(&self) -> usize {
-        self.inner.lock().failures.len()
+        self.failures.lock().len()
     }
 }
 
@@ -234,8 +269,8 @@ pub fn strip_proxy_credentials(
         if auth.enabled() {
             let mut to_remove: Vec<HeaderName> = Vec::new();
             for (name, value) in headers.iter() {
-                let lower = name.as_str().to_ascii_lowercase();
-                if ALL_SENSITIVE_AUTH_HEADERS.contains(&lower.as_str()) {
+                let lower = name.as_str();
+                if ALL_SENSITIVE_AUTH_HEADERS.contains(&lower) {
                     if let Ok(s) = value.to_str() {
                         let mut val = s.trim();
                         if val.len() >= 7 && val[..7].eq_ignore_ascii_case("bearer ") {

@@ -144,6 +144,10 @@ impl ModelMapping {
         m
     }
 
+    pub fn has_path(&self) -> bool {
+        self.path.is_some()
+    }
+
     pub fn reload_if_changed(&mut self) {
         let Some(p) = self.path.as_ref() else {
             return;

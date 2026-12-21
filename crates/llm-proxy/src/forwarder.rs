@@ -17,9 +17,9 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use bytes::Bytes;
 use proxy_types::{
-    build_upstream_url, calculate_retry_delay, classify_endpoint, extract_request_meta,
-    extract_usage_from_value, is_quota_exhaustion, BudgetStatusDto, CallType, RewriteAction,
-    RewriteRule, DEFAULT_UPSTREAM_URL,
+    build_upstream_url, calculate_retry_delay, classify_endpoint, inject_stream_options_fast,
+    extract_usage_from_value, is_quota_exhaustion, scan_request_meta_fast, BudgetStatusDto,
+    CallType, RewriteAction, RewriteRule, DEFAULT_UPSTREAM_URL,
 };
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -78,17 +78,33 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> R
         .await;
     }
 
-    let (mut meta, mut payload_val) = extract_request_meta(&body_bytes);
+    let scan = scan_request_meta_fast(&body_bytes);
+    let mut meta = scan.meta;
     let mut forward_body = body_bytes;
+    let mut payload_val: Option<Value> = None;
 
-    if let Some(Value::Object(ref mut obj)) = payload_val {
-        if meta.is_stream && !meta.has_stream_options {
-            obj.insert("stream_options".to_string(), json!({"include_usage": true}));
-            if let Ok(new_bytes) = serde_json::to_vec(obj) {
-                forward_body = Bytes::from(new_bytes);
+    if meta.is_stream && !meta.has_stream_options && scan.is_json_object {
+        if !scan.has_stream_options_key {
+            if let Some(spliced) = inject_stream_options_fast(&forward_body) {
+                forward_body = Bytes::from(spliced);
                 meta.has_stream_options = true;
             }
+        } else if let Ok(mut v) = serde_json::from_slice::<Value>(&forward_body) {
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("stream_options".to_string(), json!({"include_usage": true}));
+                let mut buf = Vec::with_capacity(forward_body.len() + 48);
+                if serde_json::to_writer(&mut buf, &v).is_ok() {
+                    forward_body = Bytes::from(buf);
+                    meta.has_stream_options = true;
+                }
+            }
+            payload_val = Some(v);
         }
+    }
+
+    let raw_enabled = state.raw_inspector.is_enabled();
+    if raw_enabled && payload_val.is_none() && !forward_body.is_empty() {
+        payload_val = serde_json::from_slice::<Value>(&forward_body).ok();
     }
 
     let model = meta.model.clone();
@@ -209,20 +225,26 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> R
         let mut route_payload: Option<Value> = None;
         let mut route_body = forward_body.clone();
         let mut applied_rewrites: Vec<RewriteRule> = Vec::new();
-        if let (Some(ref pval), Some(ref rw)) = (&payload_val, &route_res.rewriter) {
-            if let Some((new_val, fired)) = rw.apply(pval, model.as_deref()) {
-                if let Ok(bytes) = serde_json::to_vec(&new_val) {
-                    route_payload = Some(new_val);
-                    route_body = Bytes::from(bytes);
-                    applied_rewrites = fired;
-                    let desc: Vec<String> = applied_rewrites.iter().map(describe_rule).collect();
-                    state.tlog(&format!(
-                        "[telemetry] [REWRITE APPLIED] req_id={} model={} route='{}' rules=[{}]",
-                        req_id,
-                        model.as_deref().unwrap_or("None"),
-                        route_res.route_name,
-                        desc.join(", ")
-                    ));
+        if let Some(ref rw) = route_res.rewriter {
+            if payload_val.is_none() && !forward_body.is_empty() {
+                payload_val = serde_json::from_slice::<Value>(&forward_body).ok();
+            }
+            if let Some(ref pval) = payload_val {
+                if let Some((new_val, fired)) = rw.apply(pval, model.as_deref()) {
+                    let mut buf = Vec::with_capacity(forward_body.len() + 64);
+                    if serde_json::to_writer(&mut buf, &new_val).is_ok() {
+                        route_payload = Some(new_val);
+                        route_body = Bytes::from(buf);
+                        applied_rewrites = fired;
+                        let desc: Vec<String> = applied_rewrites.iter().map(describe_rule).collect();
+                        state.tlog(&format!(
+                            "[telemetry] [REWRITE APPLIED] req_id={} model={} route='{}' rules=[{}]",
+                            req_id,
+                            model.as_deref().unwrap_or("None"),
+                            route_res.route_name,
+                            desc.join(", ")
+                        ));
+                    }
                 }
             }
         }
@@ -334,7 +356,11 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> R
                             } else {
                                 None
                             },
-                            req_headers: req_headers.clone(),
+                            req_headers: if state.raw_inspector.is_enabled() {
+                                req_headers.clone()
+                            } else {
+                                HeaderMap::new()
+                            },
                             client_ip: client_ip.clone(),
                             req_seq,
                             t_start,
@@ -498,6 +524,9 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> R
                         }
 
                         if (400..500).contains(&status_u16) {
+                            if route_payload.is_none() && payload_val.is_none() && !forward_body.is_empty() {
+                                payload_val = serde_json::from_slice::<Value>(&forward_body).ok();
+                            }
                             let active_payload = route_payload.as_ref().or(payload_val.as_ref());
                             if let Some(rpayload) = active_payload {
                                 if let Some(perr) = classify_upstream_error(
@@ -601,8 +630,9 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> R
                                             pending_learn.retain(|p| !fired_params.contains(&p.param));
                                             pending_learn.extend(fired.clone());
                                             route_payload = Some(new_payload.clone());
-                                            if let Ok(bytes) = serde_json::to_vec(&new_payload) {
-                                                route_body = Bytes::from(bytes);
+                                            let mut buf = Vec::with_capacity(route_body.len() + 64);
+                                            if serde_json::to_writer(&mut buf, &new_payload).is_ok() {
+                                                route_body = Bytes::from(buf);
                                             }
                                             repair_evidence = perr.snippet.clone();
                                             let desc: Vec<String> = fired.iter().map(describe_rule).collect();
@@ -743,8 +773,10 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> R
                                 }
                             }
 
+                            let capture_raw = state.raw_inspector.is_enabled();
                             let mut output_tokens: Option<i64> = None;
                             let mut reasoning_tokens: Option<i64> = None;
+                            let mut content_byte_len: usize = 0;
                             let mut resp_text: Option<String> = None;
                             let mut resp_reasoning: Option<String> = None;
                             let mut resp_tool_calls: Option<Value> = None;
@@ -764,30 +796,30 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> R
                                     .and_then(|a| a.first())
                                     .and_then(|v| v.as_object())
                                 {
+                                    let mut content_str: Option<&str> = None;
                                     if let Some(msg) = c0.get("message").and_then(|v| v.as_object()) {
-                                        resp_text = msg
-                                            .get("content")
-                                            .and_then(|v| v.as_str())
-                                            .map(ToString::to_string);
-                                        resp_reasoning = msg
-                                            .get("reasoning_content")
-                                            .and_then(|v| v.as_str())
-                                            .map(ToString::to_string);
-                                        resp_tool_calls = msg.get("tool_calls").cloned();
-                                    }
-                                    if resp_text.is_none() {
-                                        resp_text = c0
-                                            .get("text")
-                                            .and_then(|v| v.as_str())
-                                            .map(ToString::to_string);
-                                    }
-                                }
-                                if output_tokens.is_none() {
-                                    if let Some(ref rt) = resp_text {
-                                        if !rt.is_empty() {
-                                            output_tokens = Some(((rt.len() / 4) as i64).max(1));
+                                        content_str = msg.get("content").and_then(|v| v.as_str());
+                                        if capture_raw {
+                                            resp_text = content_str.map(ToString::to_string);
+                                            resp_reasoning = msg
+                                                .get("reasoning_content")
+                                                .and_then(|v| v.as_str())
+                                                .map(ToString::to_string);
+                                            resp_tool_calls = msg.get("tool_calls").cloned();
                                         }
                                     }
+                                    if content_str.is_none() {
+                                        content_str = c0.get("text").and_then(|v| v.as_str());
+                                        if capture_raw {
+                                            resp_text = content_str.map(ToString::to_string);
+                                        }
+                                    }
+                                    if let Some(cs) = content_str {
+                                        content_byte_len = cs.len();
+                                    }
+                                }
+                                if output_tokens.is_none() && content_byte_len > 0 {
+                                    output_tokens = Some(((content_byte_len / 4) as i64).max(1));
                                 }
 
                                 if let Some(err_obj) = rj.get("error") {
@@ -1385,11 +1417,11 @@ fn prepare_upstream_headers(
     state: &AppState,
     route_res: &RouteCandidate,
 ) -> HeaderMap {
-    let mut headers = HeaderMap::new();
+    let mut headers = HeaderMap::with_capacity(req_headers.len());
     for (k, v) in req_headers.iter() {
-        let kl = k.as_str().to_ascii_lowercase();
+        let kl = k.as_str();
         if matches!(
-            kl.as_str(),
+            kl,
             "host" | "content-length" | "transfer-encoding" | "connection" | "accept-encoding"
         ) {
             continue;
@@ -1410,7 +1442,7 @@ fn prepare_upstream_headers(
 fn sanitize_upstream_resp_headers(
     state: &AppState,
     hdrs: &HeaderMap,
-    is_error: bool,
+    _is_error: bool,
 ) -> HeaderMap {
     let drop_hdrs = [
         "content-length",
@@ -1420,30 +1452,22 @@ fn sanitize_upstream_resp_headers(
         "keep-alive",
         "upgrade",
     ];
-    let sensitive_hdrs = [
-        "set-cookie",
-        "www-authenticate",
-        "x-echo-auth",
-        "authorization",
-        "x-api-key",
-    ];
-    let mut out = HeaderMap::new();
+    let mut out = HeaderMap::with_capacity(hdrs.len());
     for (k, v) in hdrs.iter() {
-        let kl = k.as_str().to_ascii_lowercase();
-        if drop_hdrs.contains(&kl.as_str()) {
+        let kl = k.as_str();
+        if drop_hdrs.contains(&kl) {
             continue;
         }
         if let Ok(vs) = v.to_str() {
-            let cleaned = if is_error || sensitive_hdrs.contains(&kl.as_str()) {
-                state.scrubber.redact_secrets(vs).into_owned()
-            } else if vs.contains("sk-") || vs.contains("Bearer ") {
-                let s = state.scrubber.redact_secrets(vs);
-                state.scrubber.redact_known_secrets(&s).into_owned()
-            } else {
-                state.scrubber.redact_known_secrets(vs).into_owned()
-            };
-            if let Ok(hv) = HeaderValue::from_str(&cleaned) {
-                out.append(k.clone(), hv);
+            match state.scrubber.redact_secrets(vs) {
+                std::borrow::Cow::Borrowed(_) => {
+                    out.append(k.clone(), v.clone());
+                }
+                std::borrow::Cow::Owned(cleaned) => {
+                    if let Ok(hv) = HeaderValue::from_str(&cleaned) {
+                        out.append(k.clone(), hv);
+                    }
+                }
             }
         } else {
             out.append(k.clone(), v.clone());

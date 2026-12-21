@@ -9,7 +9,7 @@ use futures_util::stream::BoxStream;
 use futures_util::{Stream, StreamExt};
 use pin_project_lite::pin_project;
 use proxy_types::{
-    calculate_retry_delay, extract_usage_from_value, parse_retry_after, CallType, RetryPolicy,
+    calculate_retry_delay, extract_usage_from_usage_obj, parse_retry_after, CallType, RetryPolicy,
     RewriteRule,
 };
 use serde_json::{json, Value};
@@ -499,9 +499,12 @@ fn feed_sniff_buffer(
         return;
     }
 
-    while let Some(pos) = sniff_buf.iter().position(|&b| b == b'\n') {
-        let line_bytes: Vec<u8> = sniff_buf.drain(..=pos).collect();
-        let line = String::from_utf8_lossy(&line_bytes);
+    let mut cursor = 0usize;
+    while let Some(rel) = sniff_buf[cursor..].iter().position(|&b| b == b'\n') {
+        let end = cursor + rel;
+        let line_slice = &sniff_buf[cursor..end];
+        cursor = end + 1;
+        let line = String::from_utf8_lossy(line_slice);
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -518,8 +521,11 @@ fn feed_sniff_buffer(
             has_real_content,
         );
         if *stream_retry_needed || *has_real_content {
-            return;
+            break;
         }
+    }
+    if cursor > 0 {
+        sniff_buf.drain(..cursor);
     }
 }
 
@@ -716,47 +722,302 @@ impl TelemetryStream {
         if data_str == "[DONE]" || data_str.is_empty() {
             return;
         }
-        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(data_str) {
-            if let Some(u) = obj.get("usage") {
-                if u.is_object() {
-                    self.collected_usage = Some(u.clone());
+
+        // Zero-allocation borrowed SSE chunk parser (only allocates on final `usage` or rare `error`).
+        struct SseLineVisitor<'a> {
+            content_chars: &'a mut usize,
+            collected_content: &'a mut Option<String>,
+            collected_reasoning: &'a mut Option<String>,
+            usage_raw: Option<&'a serde_json::value::RawValue>,
+            error_raw: Option<&'a serde_json::value::RawValue>,
+        }
+
+        struct ChoicesVisitor<'a> {
+            content_chars: &'a mut usize,
+            collected_content: &'a mut Option<String>,
+            collected_reasoning: &'a mut Option<String>,
+        }
+
+        struct ChoiceElem<'a> {
+            content_chars: &'a mut usize,
+            collected_content: &'a mut Option<String>,
+            collected_reasoning: &'a mut Option<String>,
+        }
+
+        struct DeltaElem<'a> {
+            content_chars: &'a mut usize,
+            collected_content: &'a mut Option<String>,
+            collected_reasoning: &'a mut Option<String>,
+        }
+
+        struct OptCowStr<'a>(Option<std::borrow::Cow<'a, str>>);
+        impl<'de> serde::Deserialize<'de> for OptCowStr<'de> {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct V;
+                impl<'de> serde::de::Visitor<'de> for V {
+                    type Value = OptCowStr<'de>;
+                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        f.write_str("optional string")
+                    }
+                    fn visit_borrowed_str<E: serde::de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+                        Ok(OptCowStr(Some(std::borrow::Cow::Borrowed(v))))
+                    }
+                    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                        Ok(OptCowStr(Some(std::borrow::Cow::Owned(v.to_string()))))
+                    }
+                    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(OptCowStr(None))
+                    }
+                    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                        Ok(OptCowStr(None))
+                    }
+                    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                        Ok(OptCowStr(None))
+                    }
+                    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                        Ok(OptCowStr(None))
+                    }
+                    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                        Ok(OptCowStr(None))
+                    }
+                    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                        Ok(OptCowStr(None))
+                    }
+                    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                        while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+                        Ok(OptCowStr(None))
+                    }
                 }
+                d.deserialize_any(V)
             }
-            if let Some(Value::Array(choices)) = obj.get("choices") {
-                for choice in choices {
-                    if let Some(delta) = choice.get("delta").and_then(|v| v.as_object()) {
-                        if let Some(c_val) = delta.get("content").and_then(|v| v.as_str()) {
-                            self.content_chars += c_val.len();
-                            if let Some(ref mut col) = self.collected_content {
-                                if col.len() < MAX_RAW_CAPTURE_BYTES {
-                                    let rem = MAX_RAW_CAPTURE_BYTES - col.len();
-                                    col.push_str(&c_val[..c_val.len().min(rem)]);
+        }
+
+        fn push_capped(dst: &mut String, s: &str) {
+            if dst.len() < MAX_RAW_CAPTURE_BYTES {
+                let rem = MAX_RAW_CAPTURE_BYTES - dst.len();
+                let mut end = s.len().min(rem);
+                while end > 0 && !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                dst.push_str(&s[..end]);
+            }
+        }
+
+        impl<'de> serde::de::DeserializeSeed<'de> for DeltaElem<'_> {
+            type Value = ();
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+                struct V<'a>(DeltaElem<'a>);
+                impl<'de> serde::de::Visitor<'de> for V<'_> {
+                    type Value = ();
+                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        f.write_str("delta object")
+                    }
+                    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                            match key.as_ref() {
+                                "content" => {
+                                    if let OptCowStr(Some(c_val)) = map.next_value::<OptCowStr<'de>>()? {
+                                        *self.0.content_chars += c_val.len();
+                                        if let Some(ref mut col) = self.0.collected_content {
+                                            push_capped(col, c_val.as_ref());
+                                        }
+                                    }
+                                }
+                                "reasoning_content" => {
+                                    if let OptCowStr(Some(r_val)) = map.next_value::<OptCowStr<'de>>()? {
+                                        *self.0.content_chars += r_val.len();
+                                        if let Some(ref mut col) = self.0.collected_reasoning {
+                                            push_capped(col, r_val.as_ref());
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    let _: serde::de::IgnoredAny = map.next_value()?;
                                 }
                             }
                         }
-                        if let Some(r_val) = delta.get("reasoning_content").and_then(|v| v.as_str()) {
-                            self.content_chars += r_val.len();
-                            if let Some(ref mut col) = self.collected_reasoning {
-                                if col.len() < MAX_RAW_CAPTURE_BYTES {
-                                    let rem = MAX_RAW_CAPTURE_BYTES - col.len();
-                                    col.push_str(&r_val[..r_val.len().min(rem)]);
+                        Ok(())
+                    }
+                    fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> { Ok(()) }
+                    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<(), E> { Ok(()) }
+                    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<(), E> { Ok(()) }
+                    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<(), E> { Ok(()) }
+                    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<(), E> { Ok(()) }
+                    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<(), E> { Ok(()) }
+                    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                        Ok(())
+                    }
+                }
+                d.deserialize_any(V(self))
+            }
+        }
+
+        impl<'de> serde::de::DeserializeSeed<'de> for ChoiceElem<'_> {
+            type Value = ();
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+                struct V<'a>(ChoiceElem<'a>);
+                impl<'de> serde::de::Visitor<'de> for V<'_> {
+                    type Value = ();
+                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        f.write_str("choice object")
+                    }
+                    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                            match key.as_ref() {
+                                "delta" => {
+                                    map.next_value_seed(DeltaElem {
+                                        content_chars: self.0.content_chars,
+                                        collected_content: self.0.collected_content,
+                                        collected_reasoning: self.0.collected_reasoning,
+                                    })?;
+                                }
+                                "text" => {
+                                    if let OptCowStr(Some(t_val)) = map.next_value::<OptCowStr<'de>>()? {
+                                        *self.0.content_chars += t_val.len();
+                                        if let Some(ref mut col) = self.0.collected_content {
+                                            push_capped(col, t_val.as_ref());
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    let _: serde::de::IgnoredAny = map.next_value()?;
                                 }
                             }
+                        }
+                        Ok(())
+                    }
+                    fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> { Ok(()) }
+                    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<(), E> { Ok(()) }
+                    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<(), E> { Ok(()) }
+                    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<(), E> { Ok(()) }
+                    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<(), E> { Ok(()) }
+                    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<(), E> { Ok(()) }
+                    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                        Ok(())
+                    }
+                }
+                d.deserialize_any(V(self))
+            }
+        }
+
+        impl<'de> serde::de::DeserializeSeed<'de> for ChoicesVisitor<'_> {
+            type Value = ();
+            fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+                struct V<'a>(ChoicesVisitor<'a>);
+                impl<'de> serde::de::Visitor<'de> for V<'_> {
+                    type Value = ();
+                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        f.write_str("choices array")
+                    }
+                    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                        while seq
+                            .next_element_seed(ChoiceElem {
+                                content_chars: self.0.content_chars,
+                                collected_content: self.0.collected_content,
+                                collected_reasoning: self.0.collected_reasoning,
+                            })?
+                            .is_some()
+                        {}
+                        Ok(())
+                    }
+                    fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> { Ok(()) }
+                    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<(), E> { Ok(()) }
+                    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<(), E> { Ok(()) }
+                    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<(), E> { Ok(()) }
+                    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<(), E> { Ok(()) }
+                    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<(), E> { Ok(()) }
+                    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                        while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+                        Ok(())
+                    }
+                }
+                d.deserialize_any(V(self))
+            }
+        }
+
+        impl<'de> serde::de::Visitor<'de> for &mut SseLineVisitor<'de> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("SSE JSON chunk object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "usage" => {
+                            let raw: &'de serde_json::value::RawValue = map.next_value()?;
+                            let t = raw.get().trim_start();
+                            if t.starts_with('{') {
+                                self.usage_raw = Some(raw);
+                            }
+                        }
+                        "choices" => {
+                            map.next_value_seed(ChoicesVisitor {
+                                content_chars: self.content_chars,
+                                collected_content: self.collected_content,
+                                collected_reasoning: self.collected_reasoning,
+                            })?;
+                        }
+                        "error" => {
+                            let raw: &'de serde_json::value::RawValue = map.next_value()?;
+                            if !raw.get().trim_start().starts_with("null") {
+                                self.error_raw = Some(raw);
+                            }
+                        }
+                        _ => {
+                            let _: serde::de::IgnoredAny = map.next_value()?;
                         }
                     }
                 }
+                Ok(())
             }
-            if let Some(err_obj) = obj.get("error") {
-                let msg = if let Some(eo) = err_obj.as_object() {
-                    eo.get("message")
-                        .or_else(|| eo.get("type"))
-                        .and_then(|v| v.as_str())
-                        .map(ToString::to_string)
-                        .unwrap_or_else(|| err_obj.to_string())
-                } else {
-                    err_obj.to_string()
-                };
-                self.stream_error_msg = Some(msg);
+            fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> { Ok(()) }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<(), E> { Ok(()) }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<(), E> { Ok(()) }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<(), E> { Ok(()) }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<(), E> { Ok(()) }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<(), E> { Ok(()) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        let mut visitor = SseLineVisitor {
+            content_chars: &mut self.content_chars,
+            collected_content: &mut self.collected_content,
+            collected_reasoning: &mut self.collected_reasoning,
+            usage_raw: None,
+            error_raw: None,
+        };
+        let mut de = serde_json::Deserializer::from_str(data_str);
+        if serde::Deserializer::deserialize_any(&mut de, &mut visitor).is_ok()
+            && de.end().is_ok()
+        {
+            if let Some(ur) = visitor.usage_raw {
+                if let Ok(val) = serde_json::from_str::<Value>(ur.get()) {
+                    if val.is_object() {
+                        self.collected_usage = Some(val);
+                    }
+                }
+            }
+            if let Some(er) = visitor.error_raw {
+                if let Ok(err_obj) = serde_json::from_str::<Value>(er.get()) {
+                    if !err_obj.is_null() {
+                        let msg = if let Some(eo) = err_obj.as_object() {
+                            eo.get("message")
+                                .or_else(|| eo.get("type"))
+                                .and_then(|v| v.as_str())
+                                .map(ToString::to_string)
+                                .unwrap_or_else(|| err_obj.to_string())
+                        } else {
+                            err_obj.to_string()
+                        };
+                        self.stream_error_msg = Some(msg);
+                    }
+                }
             }
         }
     }
@@ -772,18 +1033,39 @@ impl TelemetryStream {
             return;
         }
 
-        while let Some(pos) = self.line_buf.iter().position(|&b| b == b'\n') {
-            let line_bytes: Vec<u8> = self.line_buf.drain(..=pos).collect();
-            let line = String::from_utf8_lossy(&line_bytes).into_owned();
-            self.parse_sse_line(&line);
+        let mut buf = std::mem::take(&mut self.line_buf);
+        let mut cursor = 0usize;
+        while let Some(rel) = buf[cursor..].iter().position(|&b| b == b'\n') {
+            let end = cursor + rel;
+            let line_slice = &buf[cursor..end];
+            cursor = end + 1;
+            match std::str::from_utf8(line_slice) {
+                Ok(s) => self.parse_sse_line(s),
+                Err(_) => {
+                    let cow = String::from_utf8_lossy(line_slice);
+                    self.parse_sse_line(&cow);
+                }
+            }
         }
+        if cursor > 0 {
+            buf.drain(..cursor);
+            if buf.is_empty() && buf.capacity() > 16 * 1024 {
+                buf.shrink_to(4096);
+            }
+        }
+        self.line_buf = buf;
     }
 
     fn flush_line_buf(&mut self) {
         if !self.line_buf.is_empty() {
-            let rem = String::from_utf8_lossy(&self.line_buf).into_owned();
-            self.line_buf.clear();
-            self.parse_sse_line(&rem);
+            let buf = std::mem::take(&mut self.line_buf);
+            match std::str::from_utf8(&buf) {
+                Ok(s) => self.parse_sse_line(s),
+                Err(_) => {
+                    let cow = String::from_utf8_lossy(&buf);
+                    self.parse_sse_line(&cow);
+                }
+            }
         }
     }
 
@@ -948,7 +1230,7 @@ fn emit_stream_telemetry(
     let mut reasoning_tokens: Option<i64> = None;
 
     if let Some(u) = collected_usage {
-        let info = extract_usage_from_value(&json!({ "usage": u }));
+        let info = extract_usage_from_usage_obj(u);
         if info.prompt_tokens.is_some() {
             input_tokens = info.prompt_tokens;
         }

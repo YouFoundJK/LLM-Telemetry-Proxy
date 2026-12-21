@@ -976,13 +976,10 @@ start_rust_engine() {
     info "Starting Rust proxy ($target_mode)..."
     (
         cd "$REPO_ROOT"
-        export MIMALLOC_ALLOW_THP="${MIMALLOC_ALLOW_THP:-0}"
-        export MIMALLOC_ARENA_EAGER_COMMIT="${MIMALLOC_ARENA_EAGER_COMMIT:-0}"
-        export MIMALLOC_ARENA_RESERVE="${MIMALLOC_ARENA_RESERVE:-64MiB}"
-        export MIMALLOC_MINIMAL_PURGE_SIZE="${MIMALLOC_MINIMAL_PURGE_SIZE:-64KiB}"
-        export MIMALLOC_PURGE_DELAY="${MIMALLOC_PURGE_DELAY:-10}"
-        export MIMALLOC_PAGE_FULL_RETAIN="${MIMALLOC_PAGE_FULL_RETAIN:-0}"
-        export MIMALLOC_PAGE_RECLAIM_ON_FREE="${MIMALLOC_PAGE_RECLAIM_ON_FREE:-1}"
+        export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-4}"
+        export MALLOC_MMAP_THRESHOLD_="${MALLOC_MMAP_THRESHOLD_:-524288}"
+        export MALLOC_TRIM_THRESHOLD_="${MALLOC_TRIM_THRESHOLD_:-1048576}"
+        export MALLOC_TOP_PAD_="${MALLOC_TOP_PAD_:-262144}"
         nohup "$RUST_BIN" "${args[@]}" >> "$PROXY_LOG_FILE" 2>&1 &
         echo "$!" > "$PROXY_PID_FILE"
     )

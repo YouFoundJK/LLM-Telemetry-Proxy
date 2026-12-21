@@ -76,6 +76,10 @@ impl ProxyController {
         let app = crate::build_proxy_router(Arc::clone(&self.state));
         let (tx, rx) = oneshot::channel::<()>();
         let join = tokio::spawn(async move {
+            use axum::serve::ListenerExt;
+            let listener = listener.tap_io(|tcp| {
+                let _ = tcp.set_nodelay(true);
+            });
             let server = axum::serve(
                 listener,
                 app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
@@ -125,6 +129,7 @@ impl ProxyController {
 struct DashChild {
     child: Child,
     internal_port: u16,
+    client: Client,
 }
 
 pub struct DashGate {
@@ -136,7 +141,6 @@ pub struct DashGate {
     active_connections: AtomicUsize,
     last_activity_ms: AtomicU64,
     child_lock: Mutex<Option<DashChild>>,
-    client: Client,
     proxy_controller: Arc<ProxyController>,
     app_state: Arc<AppState>,
 }
@@ -150,11 +154,6 @@ impl DashGate {
         app_state: Arc<AppState>,
     ) -> Arc<Self> {
         let python_bin = discover_python(&repo_root);
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(5))
-            .build()
-            .unwrap_or_else(|_| Client::new());
 
         Arc::new(Self {
             repo_root,
@@ -165,7 +164,6 @@ impl DashGate {
             active_connections: AtomicUsize::new(0),
             last_activity_ms: AtomicU64::new(0),
             child_lock: Mutex::new(None),
-            client,
             proxy_controller,
             app_state,
         })
@@ -240,6 +238,11 @@ impl DashGate {
             terminate_child(&mut dc.child).await;
             *guard = None;
             self.cleanup_dashboard_files();
+            drop(guard);
+            let (active_reqs, queued_reqs, _) = self.app_state.router.aggregate_limiter_counts();
+            if active_reqs == 0 && queued_reqs == 0 {
+                let _ = tokio::task::spawn_blocking(crate::allocator::trim_unused_memory).await;
+            }
         }
     }
 
@@ -249,6 +252,8 @@ impl DashGate {
             terminate_child(&mut dc.child).await;
             *guard = None;
             self.cleanup_dashboard_files();
+            drop(guard);
+            let _ = tokio::task::spawn_blocking(crate::allocator::trim_unused_memory).await;
         }
     }
 
@@ -265,7 +270,7 @@ impl DashGate {
         let _ = fs::remove_file(data_dir.join(".dashboard.port"));
     }
 
-    async fn ensure_child_running(&self) -> Result<u16, String> {
+    async fn ensure_child_running(&self) -> Result<(u16, Client), String> {
         let mut guard = self.child_lock.lock().await;
         if let Some(ref mut dc) = *guard {
             if let Ok(None) = dc.child.try_wait() {
@@ -275,7 +280,7 @@ impl DashGate {
                     .map(|r| r.is_ok())
                     .unwrap_or(false)
                 {
-                    return Ok(dc.internal_port);
+                    return Ok((dc.internal_port, dc.client.clone()));
                 }
                 self.app_state.tlog("[dash-gate] Existing dashboard server.py unresponsive; restarting...");
                 terminate_child(&mut dc.child).await;
@@ -359,15 +364,23 @@ impl DashGate {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
 
+        let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_max_idle_per_host(2)
+            .pool_idle_timeout(Duration::from_secs(15))
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| Client::new());
         *guard = Some(DashChild {
             child,
             internal_port,
+            client: client.clone(),
         });
         self.touch_activity();
         self.app_state.tlog(&format!(
             "[dash-gate] Dashboard server.py ready on 127.0.0.1:{internal_port}."
         ));
-        Ok(internal_port)
+        Ok((internal_port, client))
     }
 }
 
@@ -625,8 +638,8 @@ async fn handle_dash_token_budget_post(
 
 async fn handle_dash_proxy(State(gate): State<Arc<DashGate>>, req: Request) -> Response {
     let guard = DashActivityGuard::new(Arc::clone(&gate));
-    let port = match gate.ensure_child_running().await {
-        Ok(p) => p,
+    let (port, client) = match gate.ensure_child_running().await {
+        Ok(pair) => pair,
         Err(e) => {
             return (
                 StatusCode::BAD_GATEWAY,
@@ -667,7 +680,7 @@ async fn handle_dash_proxy(State(gate): State<Arc<DashGate>>, req: Request) -> R
         }
     };
 
-    let mut rb = gate.client.request(method, &target_url);
+    let mut rb = client.request(method, &target_url);
     for (k, v) in &fwd_headers {
         rb = rb.header(k, v);
     }

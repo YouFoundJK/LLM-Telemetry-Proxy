@@ -288,11 +288,26 @@ fn is_managed_key_placeholder(val: &str) -> bool {
     }
 }
 
+fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() || nb.len() > hb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|w| {
+        w.iter()
+            .zip(nb.iter())
+            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+    })
+}
+
 fn might_contain_pattern_secret(s: &str) -> bool {
-    if s.contains("://")
-        || s.contains('=')
-        || s.contains(':')
-        || s.contains("sk-")
+    // URL userinfo (https://user:pass@host) or query secret (?key=... / &sig=...)
+    if (s.contains("://") && s.contains('@')) || ((s.contains('?') || s.contains('&')) && s.contains('=')) {
+        return true;
+    }
+    // Known token prefixes (zero alloc)
+    if s.contains("sk-")
         || s.contains("AIza")
         || s.contains("gsk_")
         || s.contains("xai-")
@@ -307,8 +322,20 @@ fn might_contain_pattern_secret(s: &str) -> bool {
     {
         return true;
     }
-    let lower = s.to_ascii_lowercase();
-    lower.contains("bearer ") || lower.contains("basic ") || lower.contains("incorrect api key")
+    // Auth headers, echo errors, and KV secret assignments (only scan when keywords exist)
+    if contains_ascii_case_insensitive(s, "bearer")
+        || contains_ascii_case_insensitive(s, "basic")
+        || contains_ascii_case_insensitive(s, "incorrect api key")
+    {
+        return true;
+    }
+    if s.contains(':') || s.contains('=') {
+        return contains_ascii_case_insensitive(s, "key")
+            || contains_ascii_case_insensitive(s, "token")
+            || contains_ascii_case_insensitive(s, "secret")
+            || contains_ascii_case_insensitive(s, "auth");
+    }
+    false
 }
 
 pub fn route_key_env_name(route_id: Option<&str>) -> String {
@@ -695,6 +722,14 @@ mod tests {
     #[test]
     fn test_scrubber_patterns_and_kv_skip_managed_prefix() {
         let scrubber = SecretScrubber::new();
+        // Clean URL must borrow zero-alloc
+        let clean = "https://openrouter.ai/api/v1/chat/completions";
+        assert!(matches!(scrubber.redact_secrets(clean), Cow::Borrowed(_)));
+        // Whitespace variants of Bearer/Basic must NOT bypass prefilter
+        assert!(!scrubber.redact_secrets("Bearer\tABCDEFGH12345678").contains("ABCDEFGH12345678"));
+        assert!(!scrubber.redact_secrets("Basic\ndXNlcm5hbWU6cGFzc3dvcmQ=").contains("dXNlcm5hbWU6cGFzc3dvcmQ="));
+        assert!(!scrubber.redact_secrets("Bearer\u{00a0}myOpaqueToken12345").contains("myOpaqueToken12345"));
+
         let text = "Bearer sk-1234567890abcdef https://user:pass1234@example.com/v1?api_key=mysecret123 api_key=LLM_PROXY_KEY_ROUTE_1 api_key: supersecret99";
         let out = scrubber.redact_secrets(text);
         assert!(!out.contains("sk-1234567890abcdef"));

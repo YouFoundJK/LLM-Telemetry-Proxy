@@ -28,6 +28,9 @@ impl LimiterInner {
                 break;
             }
         }
+        if self.rpm_history.is_empty() && self.rpm_history.capacity() > 128 {
+            self.rpm_history.shrink_to(16);
+        }
     }
 
     fn rpm_allows(&self) -> bool {
@@ -92,6 +95,16 @@ impl UpstreamConcurrencyLimiter {
 
     pub fn queued(&self) -> usize {
         self.inner.lock().waiters.len()
+    }
+
+    pub fn sweep_closed_waiters(&self) {
+        let now = Instant::now();
+        let mut guard = self.inner.lock();
+        guard.waiters.retain(|tx| !tx.is_closed());
+        if guard.waiters.is_empty() && guard.waiters.capacity() > 64 {
+            guard.waiters.shrink_to(16);
+        }
+        guard.prune_rpm(now);
     }
 
     pub fn max_concurrent(&self) -> usize {
@@ -273,6 +286,9 @@ impl UpstreamConcurrencyLimiter {
                 self.total_admitted.fetch_add(1, Ordering::Relaxed);
                 return;
             }
+        }
+        if guard.waiters.is_empty() && guard.waiters.capacity() > 64 {
+            guard.waiters.shrink_to(16);
         }
         guard.active_count = guard.active_count.saturating_sub(1);
     }

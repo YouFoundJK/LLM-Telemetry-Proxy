@@ -7,13 +7,14 @@ use std::thread::{self, JoinHandle};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-const MAX_BATCH_SIZE: usize = 64;
-const DB_CHANNEL_CAPACITY: usize = 512;
+const MAX_BATCH_SIZE: usize = 128;
+const DB_CHANNEL_CAPACITY: usize = 2048;
 
 pub enum DbEvent {
     ApiCall(ApiCallRecord),
     ProxyCall(ProxyCallRecord),
     Flush(oneshot::Sender<()>),
+    ShrinkMemory(oneshot::Sender<()>),
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -23,7 +24,8 @@ fn configure_pragmas(conn: &Connection) -> SqlResult<()> {
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
         PRAGMA temp_store = MEMORY;
-        PRAGMA cache_size = -2000;
+        PRAGMA cache_size = -4096;
+        PRAGMA journal_size_limit = 4194304;
         PRAGMA busy_timeout = 5000;
         ",
     )
@@ -192,6 +194,13 @@ impl TelemetryDbWriter {
         }
     }
 
+    pub async fn shrink_memory(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.tx.send(DbEvent::ShrinkMemory(tx)).is_ok() {
+            let _ = rx.await;
+        }
+    }
+
     pub async fn shutdown(mut self) {
         let (tx, rx) = oneshot::channel();
         if self.tx.send(DbEvent::Shutdown(tx)).is_ok() {
@@ -217,12 +226,22 @@ impl TelemetryDbWriter {
             }
 
             let mut flush_acks: Vec<oneshot::Sender<()>> = Vec::new();
+            let mut shrink_acks: Vec<oneshot::Sender<()>> = Vec::new();
             let mut shutdown_acks: Vec<oneshot::Sender<()>> = Vec::new();
 
-            let in_tx = conn.execute_batch("BEGIN IMMEDIATE;").is_ok();
-            if !in_tx {
-                eprintln!("[telemetry] Warning: BEGIN IMMEDIATE failed; falling back to autocommit for batch of {} events", batch.len());
-            }
+            let has_writes = batch
+                .iter()
+                .any(|ev| matches!(ev, DbEvent::ApiCall(_) | DbEvent::ProxyCall(_)));
+
+            let in_tx = if has_writes {
+                let ok = conn.execute_batch("BEGIN IMMEDIATE;").is_ok();
+                if !ok {
+                    eprintln!("[telemetry] Warning: BEGIN IMMEDIATE failed; falling back to autocommit for batch of {} events", batch.len());
+                }
+                ok
+            } else {
+                false
+            };
             for ev in batch.drain(..) {
                 match ev {
                     DbEvent::ApiCall(r) => {
@@ -291,6 +310,7 @@ impl TelemetryDbWriter {
                         }
                     }
                     DbEvent::Flush(tx) => flush_acks.push(tx),
+                    DbEvent::ShrinkMemory(tx) => shrink_acks.push(tx),
                     DbEvent::Shutdown(tx) => shutdown_acks.push(tx),
                 }
             }
@@ -298,6 +318,14 @@ impl TelemetryDbWriter {
                 if let Err(e) = conn.execute_batch("COMMIT;") {
                     eprintln!("[telemetry] Warning: COMMIT failed: {e}");
                     let _ = conn.execute_batch("ROLLBACK;");
+                }
+            }
+
+            if !shrink_acks.is_empty() {
+                let _ = conn.execute_batch("PRAGMA shrink_memory;");
+                batch.shrink_to(MAX_BATCH_SIZE);
+                for tx in shrink_acks {
+                    let _ = tx.send(());
                 }
             }
 

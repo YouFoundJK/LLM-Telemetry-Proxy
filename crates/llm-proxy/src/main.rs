@@ -8,7 +8,6 @@ use llm_proxy::load_monitor::ServerLoadMonitor;
 use llm_proxy::router::ModelRouter;
 use llm_proxy::secrets::{default_env_path_for, global_scrubber};
 use llm_proxy::state::{AppState, ProxyLogger};
-use mimalloc::MiMalloc;
 use parking_lot::RwLock;
 use proxy_types::{ModelMapping, DEFAULT_UPSTREAM_URL};
 use reqwest::Client;
@@ -18,9 +17,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
-
-#[global_allocator]
-static GLOBAL: MiMalloc = MiMalloc;
 
 #[derive(Parser, Debug)]
 #[command(name = "llm-proxy", about = "High-efficiency Rust LLM Telemetry Proxy & On-Demand Dashboard Supervisor")]
@@ -134,8 +130,9 @@ fn main() {
         .unwrap_or(2);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(worker_threads)
-        .max_blocking_threads(4)
-        .thread_keep_alive(Duration::from_secs(86_400))
+        .max_blocking_threads(8)
+        .thread_keep_alive(Duration::from_secs(30))
+        .thread_stack_size(1024 * 1024)
         .enable_all()
         .build()
         .expect("Failed building Tokio runtime");
@@ -207,8 +204,9 @@ async fn async_main(cli: Cli) {
         TelemetryDbWriter::start(&db_path).expect("Failed starting SQLite telemetry writer"),
     );
     let http_client = Client::builder()
-        .pool_max_idle_per_host(20)
-        .pool_idle_timeout(Duration::from_secs(60))
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(32)
+        .pool_idle_timeout(Duration::from_secs(90))
         .connect_timeout(Duration::from_secs(10))
         .tcp_keepalive(Duration::from_secs(30))
         .build()
@@ -245,7 +243,7 @@ async fn async_main(cli: Cli) {
         ""
     };
     logger.tlog(&format!(
-        "[telemetry] Rust Proxy starting on {}:{} (mimalloc no-thp{mem_prof_tag} + rustls + rusqlite WAL)",
+        "[telemetry] Rust Proxy starting on {}:{} (system-alloc low-rss{mem_prof_tag} + rustls + rusqlite WAL)",
         cli.host, cli.port
     ));
     #[cfg(not(feature = "mem-prof"))]
@@ -324,6 +322,10 @@ async fn async_main(cli: Cli) {
         let (s_tx, s_rx) = oneshot::channel::<()>();
         let dash_app = build_dash_gate_router(Arc::clone(&gate));
         tokio::spawn(async move {
+            use axum::serve::ListenerExt;
+            let listener = listener.tap_io(|tcp| {
+                let _ = tcp.set_nodelay(true);
+            });
             let _ = axum::serve(
                 listener,
                 dash_app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -340,6 +342,9 @@ async fn async_main(cli: Cli) {
         ));
         dash_gate_ref = Some(gate);
     }
+
+    let (idle_trim_tx, idle_trim_rx) = oneshot::channel::<()>();
+    llm_proxy::allocator::spawn_idle_memory_trimmer(Arc::clone(&state), idle_trim_rx);
 
     #[cfg(feature = "mem-prof")]
     let mem_prof_tx = {
@@ -367,6 +372,8 @@ async fn async_main(cli: Cli) {
 
     wait_for_shutdown_signal().await;
     logger.tlog("[telemetry] Shutdown signal received; flushing telemetry and stopping...");
+
+    let _ = idle_trim_tx.send(());
 
     #[cfg(feature = "mem-prof")]
     if let Some(tx) = mem_prof_tx {

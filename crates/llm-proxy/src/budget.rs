@@ -198,6 +198,9 @@ impl RollingTokenBudget {
                 break;
             }
         }
+        if guard.usage.capacity() > 2048 && guard.usage.len() <= 1440 {
+            guard.usage.shrink_to(1500);
+        }
 
         let current_usage: u64 = guard.usage.iter().map(|(_, c)| *c).sum();
         let remaining = guard.daily_limit.saturating_sub(current_usage);
@@ -281,6 +284,9 @@ impl RollingTokenBudget {
             } else {
                 break;
             }
+        }
+        if guard.usage.capacity() > 2048 && guard.usage.len() <= 1440 {
+            guard.usage.shrink_to(1500);
         }
         let used: u64 = guard.usage.iter().map(|&(_, c)| c).sum();
         guard.daily_limit > 0 && used >= guard.daily_limit

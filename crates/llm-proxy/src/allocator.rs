@@ -1,46 +1,18 @@
-use core::ffi::{c_char, c_int, c_long, c_void};
-use serde_json::Value;
-use std::ffi::CStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::oneshot;
 
 static CONFIGURED: AtomicBool = AtomicBool::new(false);
+static TRIM_CALLS: AtomicU64 = AtomicU64::new(0);
+static TRIM_RECLAIMED_CALLS: AtomicU64 = AtomicU64::new(0);
 
-// Exact mimalloc v3 option indices from libmimalloc-sys 0.1.49 (v3/include/mimalloc.h:437-487)
-const MI_OPTION_ARENA_EAGER_COMMIT: c_int = 4;
-const MI_OPTION_PURGE_DECOMMITS: c_int = 5;
-const MI_OPTION_PURGE_DELAY: c_int = 15;
-#[cfg(test)]
-const MI_OPTION_OS_TAG: c_int = 18;
-const MI_OPTION_ARENA_RESERVE: c_int = 23;
-const MI_OPTION_PAGE_RECLAIM_ON_FREE: c_int = 35;
-const MI_OPTION_PAGE_FULL_RETAIN: c_int = 36;
-#[cfg(test)]
-const MI_OPTION_PAGE_MAX_CANDIDATES: c_int = 37;
-const MI_OPTION_ALLOW_THP: c_int = 43;
-const MI_OPTION_MINIMAL_PURGE_SIZE: c_int = 44;
-
-extern "C" {
-    #[cfg(test)]
-    fn mi_option_get(option: c_int) -> c_long;
-    fn mi_option_set_default(option: c_int, value: c_long);
-    #[cfg(test)]
-    fn mi_option_set(option: c_int, value: c_long);
-    #[allow(dead_code)]
-    fn mi_collect(force: bool);
-    fn mi_process_info(
-        elapsed_msecs: *mut usize,
-        user_msecs: *mut usize,
-        system_msecs: *mut usize,
-        current_rss: *mut usize,
-        peak_rss: *mut usize,
-        current_commit: *mut usize,
-        peak_commit: *mut usize,
-        page_faults: *mut usize,
-    );
-    fn mi_stats_get_json(buf_size: usize, buf: *mut c_char) -> *mut c_char;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+unsafe fn env_is_unset(name_nul: &[u8]) -> bool {
+    libc::getenv(name_nul.as_ptr() as *const libc::c_char).is_null()
 }
 
-/// Apply low-RSS mimalloc defaults before _mi_auto_process_init runs on Linux.
+/// Apply low-RSS allocator defaults before `main` runs on Linux.
 #[cfg(target_os = "linux")]
 #[used]
 #[link_section = ".init_array.00099"]
@@ -50,23 +22,38 @@ static EARLY_ALLOC_INIT: extern "C" fn() = early_linux_allocator_init;
 extern "C" fn early_linux_allocator_init() {
     unsafe {
         let _ = libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
-        apply_mimalloc_defaults();
+        apply_low_rss_defaults();
     }
 }
 
-unsafe fn apply_mimalloc_defaults() {
-    // Respect explicit MIMALLOC_* env vars by using mi_option_set_default
-    mi_option_set_default(MI_OPTION_ALLOW_THP, 0);
-    mi_option_set_default(MI_OPTION_ARENA_EAGER_COMMIT, 0);
-    mi_option_set_default(MI_OPTION_PURGE_DECOMMITS, 1);
-    mi_option_set_default(MI_OPTION_ARENA_RESERVE, 64 * 1024); // 64 MiB in KiB (down from 1 GiB)
-    mi_option_set_default(MI_OPTION_MINIMAL_PURGE_SIZE, 64); // 64 KiB single-slice purge (down from 2048 KiB)
-    mi_option_set_default(MI_OPTION_PURGE_DELAY, 10); // 10 ms (down from 1000 ms)
-    mi_option_set_default(MI_OPTION_PAGE_FULL_RETAIN, 0); // 0 retained empty pages per size class
-    mi_option_set_default(MI_OPTION_PAGE_RECLAIM_ON_FREE, 1); // reclaim abandoned pages across threads on free
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+unsafe fn apply_low_rss_defaults() {
+    // Respect explicit glibc env overrides (safe pre-main because we only call libc::getenv).
+    // Strategy: lavish warm memory under active load for maximum speed, then deterministic
+    // two-stage idle cleanup (PRAGMA shrink_memory + cache prune + malloc_trim(0)) when idle.
+    if env_is_unset(b"MALLOC_ARENA_MAX\0") {
+        // 1 arena per core on 4-core aarch64 -> zero cross-core lock contention under burst load.
+        libc::mallopt(libc::M_ARENA_MAX, 4);
+    }
+    if env_is_unset(b"MALLOC_MMAP_THRESHOLD_\0") {
+        // Keep <= 512 KiB buffers warm in user-space arenas during load (zero mmap/munmap/TLB
+        // shootdown churn); >= 512 KiB payloads still direct-mmap/munmap straight to 0 RSS on drop.
+        // Setting this also permanently disables glibc's dynamic 32 MiB threshold heuristic.
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 512 * 1024);
+    }
+    if env_is_unset(b"MALLOC_TRIM_THRESHOLD_\0") {
+        // Avoid automatic brk/systrim syscalls during active bursts; idle cleanup runs malloc_trim(0).
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 1024 * 1024);
+    }
+    if env_is_unset(b"MALLOC_TOP_PAD_\0") {
+        libc::mallopt(libc::M_TOP_PAD, 256 * 1024);
+    }
 }
 
-/// Configure mimalloc and Linux THP settings for minimal physical RSS.
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+unsafe fn apply_low_rss_defaults() {}
+
+/// Configure the system allocator and Linux THP settings for minimal physical RSS.
 pub fn configure_low_rss_allocator() {
     if CONFIGURED.swap(true, Ordering::AcqRel) {
         return;
@@ -76,105 +63,230 @@ pub fn configure_low_rss_allocator() {
         let _ = libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
     }
     unsafe {
-        apply_mimalloc_defaults();
+        apply_low_rss_defaults();
     }
+}
+
+/// Process-wide heap trim returning freed pages back to the OS kernel.
+pub fn trim_unused_memory() -> bool {
+    TRIM_CALLS.fetch_add(1, Ordering::Relaxed);
+    let reclaimed = trim_unused_memory_impl();
+    if reclaimed {
+        TRIM_RECLAIMED_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+    reclaimed
+}
+
+pub fn trim_counters() -> (u64, u64) {
+    (
+        TRIM_CALLS.load(Ordering::Relaxed),
+        TRIM_RECLAIMED_CALLS.load(Ordering::Relaxed),
+    )
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn trim_unused_memory_impl() -> bool {
+    unsafe { libc::malloc_trim(0) != 0 }
+}
+
+#[cfg(windows)]
+fn trim_unused_memory_impl() -> bool {
+    extern "system" {
+        fn GetProcessHeap() -> *mut core::ffi::c_void;
+        fn HeapCompact(h_heap: *mut core::ffi::c_void, dw_flags: u32) -> usize;
+    }
+    unsafe {
+        let heap = GetProcessHeap();
+        if heap.is_null() {
+            return false;
+        }
+        HeapCompact(heap, 0) != 0
+    }
+}
+
+#[cfg(all(not(all(target_os = "linux", target_env = "gnu")), not(windows)))]
+fn trim_unused_memory_impl() -> bool {
+    false
+}
+
+/// Spawn a lightweight two-stage post-burst idle memory cleaner.
+///
+/// While steady-idle (`cleanup_stage == 0`), this performs zero syscalls and zero allocations.
+/// During active traffic (`active_reqs > 0 || queued_reqs > 0`), it never interferes with the
+/// allocator or SQLite cache so the gateway runs at maximum speed.
+/// After traffic returns to idle:
+///   - Stage 1 (~30s idle): `PRAGMA shrink_memory`, prune expired auth failures / circuit
+///     caches / closed waiters, then off-thread `malloc_trim(0)`.
+///   - Stage 2 (~100s idle, after `reqwest`'s 90s `pool_idle_timeout`): second off-thread
+///     `malloc_trim(0)` to return freed TLS/HTTP2 socket buffers to the OS kernel.
+pub fn spawn_idle_memory_trimmer(
+    state: Arc<crate::state::AppState>,
+    shutdown_rx: oneshot::Receiver<()>,
+) {
+    spawn_idle_memory_trimmer_with_intervals(
+        state,
+        Duration::from_secs(15),
+        Duration::from_secs(30),
+        Duration::from_secs(100),
+        shutdown_rx,
+    );
+}
+
+fn spawn_idle_memory_trimmer_with_intervals(
+    state: Arc<crate::state::AppState>,
+    poll_interval: Duration,
+    stage1_idle_delay: Duration,
+    stage2_idle_delay: Duration,
+    mut shutdown_rx: oneshot::Receiver<()>,
+) {
+    tokio::spawn(async move {
+        let mut last_admitted: u64 = 0;
+        let mut idle_since: Option<tokio::time::Instant> = None;
+        let mut cleanup_stage: u8 = 0;
+
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(poll_interval) => {
+                    if cleanup_stage != 0 {
+                        state.router.sweep_closed_waiters();
+                    }
+                    let (active_reqs, queued_reqs, admitted_total) =
+                        state.router.aggregate_limiter_counts();
+
+                    if admitted_total != last_admitted {
+                        last_admitted = admitted_total;
+                        cleanup_stage = 2;
+                        if active_reqs == 0 && queued_reqs == 0 {
+                            idle_since = Some(tokio::time::Instant::now());
+                        } else {
+                            idle_since = None;
+                        }
+                        continue;
+                    }
+
+                    if active_reqs > 0 || queued_reqs > 0 {
+                        idle_since = None;
+                        if cleanup_stage == 0 {
+                            cleanup_stage = 2;
+                        }
+                        continue;
+                    }
+
+                    if cleanup_stage == 0 {
+                        idle_since = None;
+                        continue;
+                    }
+
+                    let started_idle = *idle_since.get_or_insert_with(tokio::time::Instant::now);
+                    let idle_elapsed = started_idle.elapsed();
+
+                    if cleanup_stage == 2 && idle_elapsed >= stage1_idle_delay {
+                        state.db_writer.shrink_memory().await;
+                        state.authenticator.prune_expired_failures();
+                        state.router.prune_expired_caches();
+                        let (a2, q2, adm2) = state.router.aggregate_limiter_counts();
+                        if a2 == 0 && q2 == 0 && adm2 == last_admitted {
+                            let _ = tokio::task::spawn_blocking(trim_unused_memory).await;
+                            cleanup_stage = 1;
+                        } else {
+                            if adm2 != last_admitted {
+                                last_admitted = adm2;
+                            }
+                            idle_since = None;
+                        }
+                    } else if cleanup_stage == 1 && idle_elapsed >= stage2_idle_delay {
+                        let (a2, q2, adm2) = state.router.aggregate_limiter_counts();
+                        if a2 == 0 && q2 == 0 && adm2 == last_admitted {
+                            let _ = tokio::task::spawn_blocking(trim_unused_memory).await;
+                            cleanup_stage = 0;
+                            idle_since = None;
+                        } else if adm2 != last_admitted {
+                            last_admitted = adm2;
+                            cleanup_stage = 2;
+                            idle_since = if a2 == 0 && q2 == 0 {
+                                Some(tokio::time::Instant::now())
+                            } else {
+                                None
+                            };
+                        } else {
+                            idle_since = None;
+                        }
+                    }
+                }
+                _ = &mut shutdown_rx => {
+                    break;
+                }
+            }
+        }
+    });
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct MimallocStatsSnapshot {
-    pub committed_current: u64,
-    pub committed_peak: u64,
-    pub reserved_current: u64,
-    pub page_committed_current: u64,
-    pub pages_current: u64,
-    pub pages_abandoned_current: u64,
-    pub theaps_current: u64,
-    pub arenas_total: u64,
-    pub purged_total: u64,
-    pub purge_calls: u64,
-    pub rss_current: u64,
-    pub rss_peak: u64,
+pub struct AllocatorStatsSnapshot {
+    pub arena_span_bytes: u64,
+    pub used_arena_bytes: u64,
+    pub free_arena_bytes: u64,
+    pub free_chunks: u64,
+    pub direct_mmap_bytes: u64,
+    pub direct_mmap_blocks: u64,
+    pub trim_calls: u64,
+    pub trim_reclaimed_calls: u64,
 }
 
-fn json_u64_current(v: &Value, key: &str) -> u64 {
-    v.get(key)
-        .and_then(|obj| obj.get("current"))
-        .and_then(|x| x.as_u64().or_else(|| x.as_i64().map(|n| n.max(0) as u64)))
-        .unwrap_or(0)
+impl AllocatorStatsSnapshot {
+    pub fn total_live_bytes(&self) -> u64 {
+        self.used_arena_bytes.saturating_add(self.direct_mmap_bytes)
+    }
 }
 
-fn json_u64_peak(v: &Value, key: &str) -> u64 {
-    v.get(key)
-        .and_then(|obj| obj.get("peak"))
-        .and_then(|x| x.as_u64().or_else(|| x.as_i64().map(|n| n.max(0) as u64)))
-        .unwrap_or(0)
-}
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn collect_allocator_stats_impl(snap: &mut AllocatorStatsSnapshot) {
+    use std::sync::OnceLock;
+    type Mallinfo2Fn = unsafe extern "C" fn() -> libc::mallinfo2;
+    static MALLINFO2: OnceLock<Option<Mallinfo2Fn>> = OnceLock::new();
 
-fn json_u64_scalar(v: &Value, key: &str) -> u64 {
-    v.get(key)
-        .and_then(|x| x.as_u64().or_else(|| x.as_i64().map(|n| n.max(0) as u64)))
-        .unwrap_or(0)
-}
-
-pub fn collect_mimalloc_stats() -> MimallocStatsSnapshot {
-    let mut snap = MimallocStatsSnapshot::default();
-    let mut current_rss: usize = 0;
-    let mut peak_rss: usize = 0;
-    let mut current_commit: usize = 0;
-    let mut peak_commit: usize = 0;
-    unsafe {
-        mi_process_info(
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut current_rss,
-            &mut peak_rss,
-            &mut current_commit,
-            &mut peak_commit,
-            std::ptr::null_mut(),
+    let mi2_fn = *MALLINFO2.get_or_init(|| unsafe {
+        let sym = libc::dlsym(
+            libc::RTLD_DEFAULT,
+            b"mallinfo2\0".as_ptr() as *const libc::c_char,
         );
-    }
-    snap.rss_current = current_rss as u64;
-    snap.rss_peak = peak_rss as u64;
-    snap.committed_current = current_commit as u64;
-    snap.committed_peak = peak_commit as u64;
-
-    unsafe {
-        let json_ptr = mi_stats_get_json(0, std::ptr::null_mut());
-        if !json_ptr.is_null() {
-            if let Ok(text) = CStr::from_ptr(json_ptr).to_str() {
-                if let Ok(val) = serde_json::from_str::<Value>(text) {
-                    if let Some(proc_obj) = val.get("process") {
-                        let rc = json_u64_scalar(proc_obj, "rss_current");
-                        let rp = json_u64_scalar(proc_obj, "rss_peak");
-                        if rc > 0 {
-                            snap.rss_current = rc;
-                        }
-                        if rp > 0 {
-                            snap.rss_peak = rp;
-                        }
-                    }
-                    let cc = json_u64_current(&val, "committed");
-                    let cp = json_u64_peak(&val, "committed");
-                    if cc > 0 {
-                        snap.committed_current = cc;
-                    }
-                    if cp > 0 {
-                        snap.committed_peak = cp;
-                    }
-                    snap.reserved_current = json_u64_current(&val, "reserved");
-                    snap.page_committed_current = json_u64_current(&val, "page_committed");
-                    snap.pages_current = json_u64_current(&val, "pages");
-                    snap.pages_abandoned_current = json_u64_current(&val, "pages_abandoned");
-                    snap.theaps_current = json_u64_current(&val, "theaps");
-                    snap.arenas_total = json_u64_scalar(&val, "arena_count");
-                    snap.purged_total = json_u64_scalar(&val, "purged");
-                    snap.purge_calls = json_u64_scalar(&val, "purge_calls");
-                }
-            }
-            libmimalloc_sys::mi_free(json_ptr as *mut c_void);
+        if sym.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<*mut libc::c_void, Mallinfo2Fn>(sym))
         }
+    });
+
+    if let Some(f) = mi2_fn {
+        let info = unsafe { f() };
+        snap.arena_span_bytes = info.arena as u64;
+        snap.used_arena_bytes = info.uordblks as u64;
+        snap.free_arena_bytes = info.fordblks as u64;
+        snap.free_chunks = info.ordblks as u64;
+        snap.direct_mmap_bytes = info.hblkhd as u64;
+        snap.direct_mmap_blocks = info.hblks as u64;
+    } else {
+        let info = unsafe { libc::mallinfo() };
+        snap.arena_span_bytes = (info.arena as u32) as u64;
+        snap.used_arena_bytes = (info.uordblks as u32) as u64;
+        snap.free_arena_bytes = (info.fordblks as u32) as u64;
+        snap.free_chunks = (info.ordblks as u32) as u64;
+        snap.direct_mmap_bytes = (info.hblkhd as u32) as u64;
+        snap.direct_mmap_blocks = (info.hblks as u32) as u64;
     }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn collect_allocator_stats_impl(_snap: &mut AllocatorStatsSnapshot) {}
+
+pub fn collect_allocator_stats() -> AllocatorStatsSnapshot {
+    let (trim_calls, trim_reclaimed_calls) = trim_counters();
+    let mut snap = AllocatorStatsSnapshot {
+        trim_calls,
+        trim_reclaimed_calls,
+        ..Default::default()
+    };
+    collect_allocator_stats_impl(&mut snap);
     snap
 }
 
@@ -185,10 +297,9 @@ struct OsMemSummary {
     hwm_kb: u64,
     dirty_kb: u64,
     thp_kb: u64,
-    mimalloc_rss_kb: u64,
-    mimalloc_virt_kb: u64,
-    glibc_heap_kb: u64,
-    stacks_anon_kb: u64,
+    glibc_brk_kb: u64,
+    anon_mmap_kb: u64,
+    anon_virt_kb: u64,
     bin_libs_kb: u64,
     other_kb: u64,
     threads: u64,
@@ -204,7 +315,7 @@ fn parse_kb_line(line: &str) -> u64 {
 }
 
 #[cfg(all(any(feature = "mem-prof", test), target_os = "linux"))]
-fn collect_os_mem_summary(_mi: &MimallocStatsSnapshot) -> OsMemSummary {
+fn collect_os_mem_summary(_alloc: &AllocatorStatsSnapshot) -> OsMemSummary {
     use std::fs;
     let mut os = OsMemSummary::default();
 
@@ -237,23 +348,14 @@ fn collect_os_mem_summary(_mi: &MimallocStatsSnapshot) -> OsMemSummary {
         let mut cur_perms = String::new();
         let mut cur_size_kb = 0u64;
         let mut cur_rss_kb = 0u64;
-        let mut prev_guard = false;
 
-        let flush = |name: &str,
-                     perms: &str,
-                     sz: u64,
-                     rss: u64,
-                     was_guard: bool,
-                     out: &mut OsMemSummary| {
-            if name == "[anon:mimalloc]" {
-                out.mimalloc_rss_kb += rss;
-                out.mimalloc_virt_kb += sz;
-            } else if name == "[heap]" {
-                out.glibc_heap_kb += rss;
-            } else if name.is_empty() || name == "[anon]" {
+        let flush = |name: &str, perms: &str, sz: u64, rss: u64, out: &mut OsMemSummary| {
+            if name == "[heap]" {
+                out.glibc_brk_kb += rss;
+            } else if name.is_empty() || name == "[anon]" || name.starts_with("[anon:") {
                 if perms != "---p" {
-                    let _ = was_guard;
-                    out.stacks_anon_kb += rss;
+                    out.anon_mmap_kb += rss;
+                    out.anon_virt_kb += sz;
                 }
             } else if name.contains("llm-proxy") || name.contains(".so") {
                 out.bin_libs_kb += rss;
@@ -271,15 +373,7 @@ fn collect_os_mem_summary(_mi: &MimallocStatsSnapshot) -> OsMemSummary {
                     && line.split_whitespace().count() >= 5
                 {
                     if !cur_perms.is_empty() {
-                        flush(
-                            &cur_name,
-                            &cur_perms,
-                            cur_size_kb,
-                            cur_rss_kb,
-                            prev_guard,
-                            &mut os,
-                        );
-                        prev_guard = cur_perms == "---p";
+                        flush(&cur_name, &cur_perms, cur_size_kb, cur_rss_kb, &mut os);
                     }
                     let mut parts = line.split_whitespace();
                     let _addr = parts.next();
@@ -300,14 +394,7 @@ fn collect_os_mem_summary(_mi: &MimallocStatsSnapshot) -> OsMemSummary {
             }
         }
         if !cur_perms.is_empty() {
-            flush(
-                &cur_name,
-                &cur_perms,
-                cur_size_kb,
-                cur_rss_kb,
-                prev_guard,
-                &mut os,
-            );
+            flush(&cur_name, &cur_perms, cur_size_kb, cur_rss_kb, &mut os);
         }
     }
 
@@ -318,13 +405,11 @@ fn collect_os_mem_summary(_mi: &MimallocStatsSnapshot) -> OsMemSummary {
 }
 
 #[cfg(all(any(feature = "mem-prof", test), not(target_os = "linux")))]
-fn collect_os_mem_summary(mi: &MimallocStatsSnapshot) -> OsMemSummary {
+fn collect_os_mem_summary(alloc: &AllocatorStatsSnapshot) -> OsMemSummary {
     OsMemSummary {
-        rss_kb: mi.rss_current / 1024,
-        hwm_kb: mi.rss_peak / 1024,
-        dirty_kb: mi.committed_current / 1024,
-        mimalloc_rss_kb: mi.committed_current / 1024,
-        mimalloc_virt_kb: mi.reserved_current / 1024,
+        glibc_brk_kb: alloc.arena_span_bytes / 1024,
+        anon_mmap_kb: alloc.direct_mmap_bytes / 1024,
+        anon_virt_kb: alloc.direct_mmap_bytes / 1024,
         ..Default::default()
     }
 }
@@ -341,8 +426,8 @@ fn mb_from_bytes(b: u64) -> f64 {
 
 #[cfg(any(feature = "mem-prof", test))]
 pub fn format_memory_report(state: &crate::state::AppState, reason: &str) -> [String; 3] {
-    let mi = collect_mimalloc_stats();
-    let os = collect_os_mem_summary(&mi);
+    let alloc = collect_allocator_stats();
+    let os = collect_os_mem_summary(&alloc);
     let uptime_s = state.started_at.elapsed().as_secs();
     let (active_reqs, queued_reqs, admitted_total) = state.router.aggregate_limiter_counts();
     let (routes_cnt, rr_keys, unsupported_cache) = state.router.memory_counts();
@@ -353,15 +438,14 @@ pub fn format_memory_report(state: &crate::state::AppState, reason: &str) -> [St
     let raw_subs = state.raw_inspector.subscriber_count();
 
     let l1 = format!(
-        "[mem-prof] [1/3 OS] reason={reason} uptime={uptime_s}s rss={:.2}MB hwm={:.2}MB dirty={:.2}MB thp={:.2}MB | vma_rss: mimalloc={:.2}MB(virt={:.2}MB) glibc_heap={:.2}MB stacks_anon={:.2}MB bin_libs={:.2}MB other={:.2}MB | threads={} fds={}",
+        "[mem-prof] [1/3 OS] reason={reason} uptime={uptime_s}s rss={:.2}MB hwm={:.2}MB dirty={:.2}MB thp={:.2}MB | vma_rss: glibc_brk={:.2}MB anon_mmap={:.2}MB(virt={:.2}MB) bin_libs={:.2}MB other={:.2}MB | threads={} fds={}",
         mb_from_kb(os.rss_kb),
         mb_from_kb(os.hwm_kb),
         mb_from_kb(os.dirty_kb),
         mb_from_kb(os.thp_kb),
-        mb_from_kb(os.mimalloc_rss_kb),
-        mb_from_kb(os.mimalloc_virt_kb),
-        mb_from_kb(os.glibc_heap_kb),
-        mb_from_kb(os.stacks_anon_kb),
+        mb_from_kb(os.glibc_brk_kb),
+        mb_from_kb(os.anon_mmap_kb),
+        mb_from_kb(os.anon_virt_kb),
         mb_from_kb(os.bin_libs_kb),
         mb_from_kb(os.other_kb),
         os.threads,
@@ -369,17 +453,16 @@ pub fn format_memory_report(state: &crate::state::AppState, reason: &str) -> [St
     );
 
     let l2 = format!(
-        "[mem-prof] [2/3 MIMALLOC] committed={:.2}MB(peak={:.2}MB) reserved={:.2}MB page_committed={:.2}MB pages={}(abandoned={}) theaps={} arenas={} purged_total={:.2}MB(calls={})",
-        mb_from_bytes(mi.committed_current),
-        mb_from_bytes(mi.committed_peak),
-        mb_from_bytes(mi.reserved_current),
-        mb_from_bytes(mi.page_committed_current),
-        mi.pages_current,
-        mi.pages_abandoned_current,
-        mi.theaps_current,
-        mi.arenas_total,
-        mb_from_bytes(mi.purged_total),
-        mi.purge_calls,
+        "[mem-prof] [2/3 ALLOC] allocator=system-glibc total_live={:.2}MB used_arena={:.2}MB free_arena={:.2}MB arena_span={:.2}MB direct_mmap={:.2}MB(blocks={}) free_chunks={} trims={}(reclaimed={})",
+        mb_from_bytes(alloc.total_live_bytes()),
+        mb_from_bytes(alloc.used_arena_bytes),
+        mb_from_bytes(alloc.free_arena_bytes),
+        mb_from_bytes(alloc.arena_span_bytes),
+        mb_from_bytes(alloc.direct_mmap_bytes),
+        alloc.direct_mmap_blocks,
+        alloc.free_chunks,
+        alloc.trim_calls,
+        alloc.trim_reclaimed_calls,
     );
 
     let l3 = format!(
@@ -398,14 +481,14 @@ pub fn log_memory_snapshot(state: &crate::state::AppState, reason: &str) {
 
 #[cfg(feature = "mem-prof")]
 pub fn spawn_memory_profiler(
-    state: std::sync::Arc<crate::state::AppState>,
+    state: Arc<crate::state::AppState>,
     interval_secs: u64,
-    mut shutdown_rx: tokio::sync::oneshot::Receiver<()>,
+    mut shutdown_rx: oneshot::Receiver<()>,
 ) {
     if interval_secs == 0 {
         return;
     }
-    let period = std::time::Duration::from_secs(interval_secs);
+    let period = Duration::from_secs(interval_secs);
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -436,40 +519,12 @@ mod tests {
     use proxy_types::ModelMapping;
     use reqwest::Client;
     use std::fs;
-    use std::sync::Arc;
 
-    #[test]
-    fn test_mimalloc_option_sentinels_and_low_rss_defaults() {
-        unsafe {
-            assert_eq!(mi_option_get(MI_OPTION_OS_TAG), 100);
-            assert_eq!(mi_option_get(MI_OPTION_PAGE_MAX_CANDIDATES), 4);
-        }
-
-        configure_low_rss_allocator();
-        unsafe {
-            // Re-assert via mi_option_set_default semantics on uninitialized/defaulted options
-            let _ = mi_option_set as unsafe extern "C" fn(c_int, c_long);
-            assert_eq!(mi_option_get(MI_OPTION_ALLOW_THP), 0);
-            assert_eq!(mi_option_get(MI_OPTION_ARENA_EAGER_COMMIT), 0);
-            assert_eq!(mi_option_get(MI_OPTION_PURGE_DECOMMITS), 1);
-            assert_eq!(mi_option_get(MI_OPTION_ARENA_RESERVE), 64 * 1024);
-            assert_eq!(mi_option_get(MI_OPTION_MINIMAL_PURGE_SIZE), 64);
-            assert_eq!(mi_option_get(MI_OPTION_PURGE_DELAY), 10);
-            assert_eq!(mi_option_get(MI_OPTION_PAGE_FULL_RETAIN), 0);
-            assert_eq!(mi_option_get(MI_OPTION_PAGE_RECLAIM_ON_FREE), 1);
-        }
-    }
-
-    #[test]
-    fn test_collect_mimalloc_stats_returns_live_snapshot() {
-        let _alloc_box = Box::new([42u8; 4096]);
-        let snap = collect_mimalloc_stats();
-        assert!(snap.rss_current > 0 || snap.committed_current > 0 || snap.pages_current > 0);
-    }
-
-    #[test]
-    fn test_format_memory_report_three_lines() {
-        let tmp_dir = std::env::temp_dir().join(format!("llm_proxy_memprof_test_{}", std::process::id()));
+    fn build_test_state(tag: &str) -> (Arc<AppState>, std::path::PathBuf) {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "llm_proxy_alloc_test_{tag}_{}",
+            std::process::id()
+        ));
         let _ = fs::create_dir_all(&tmp_dir);
         let db_path = tmp_dir.join("telemetry.db");
         let _ = fs::remove_file(&db_path);
@@ -479,8 +534,13 @@ mod tests {
         let budget = RollingTokenBudget::new(1000, None, None);
         let db_writer = Arc::new(TelemetryDbWriter::start(&db_path).unwrap());
         let client = Client::new();
-        let load_monitor = ServerLoadMonitor::with_client(None, ModelMapping::default(), client.clone());
-        let raw_inspector = RawInspector::new(tmp_dir.join("payloads.jsonl"), tmp_dir.clone(), Arc::clone(global_scrubber()));
+        let load_monitor =
+            ServerLoadMonitor::with_client(None, ModelMapping::default(), client.clone());
+        let raw_inspector = RawInspector::new(
+            tmp_dir.join("payloads.jsonl"),
+            tmp_dir.clone(),
+            Arc::clone(global_scrubber()),
+        );
         let logger = ProxyLogger::new(None, Arc::clone(global_scrubber()));
 
         let state = AppState::new(
@@ -497,12 +557,63 @@ mod tests {
             "https://example.com/v1".to_string(),
             tmp_dir.clone(),
         );
+        (state, tmp_dir)
+    }
 
+    #[test]
+    fn test_configure_trim_and_collect_allocator_stats() {
+        configure_low_rss_allocator();
+        configure_low_rss_allocator(); // idempotent
+
+        let before = collect_allocator_stats().trim_calls;
+        let _ = trim_unused_memory();
+        let after = collect_allocator_stats();
+        assert!(after.trim_calls > before);
+        assert!(after.total_live_bytes() >= after.used_arena_bytes);
+    }
+
+    #[test]
+    fn test_format_memory_report_three_lines() {
+        let (state, tmp_dir) = build_test_state("report");
         let lines = format_memory_report(&state, "unit_test");
         assert!(lines[0].starts_with("[mem-prof] [1/3 OS] reason=unit_test"));
-        assert!(lines[1].starts_with("[mem-prof] [2/3 MIMALLOC]"));
+        assert!(lines[1].starts_with("[mem-prof] [2/3 ALLOC] allocator=system-glibc"));
         assert!(lines[2].starts_with("[mem-prof] [3/3 APP]"));
-
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_idle_memory_trimmer_triggers_twice_after_admission() {
+        let (state, tmp_dir) = build_test_state("trimmer");
+        let before = trim_counters().0;
+
+        // Simulate admitting a request and completing it
+        let chain = state.router.resolve_chain(Some("test-model"));
+        let admitted = state.router.select_admission_route(chain);
+        assert!(admitted.is_some());
+        drop(admitted);
+
+        let (tx, rx) = oneshot::channel();
+        spawn_idle_memory_trimmer_with_intervals(
+            Arc::clone(&state),
+            Duration::from_millis(20),
+            Duration::from_millis(25),
+            Duration::from_millis(60),
+            rx,
+        );
+
+        // Wait enough time for both post-burst trims to fire
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while trim_counters().0 < before + 2 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let after = trim_counters().0;
+        let _ = tx.send(());
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        assert!(
+            after >= before + 2,
+            "expected at least 2 post-burst trims, before={before}, after={after}"
+        );
     }
 }

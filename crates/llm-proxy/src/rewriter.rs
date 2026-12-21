@@ -335,6 +335,51 @@ pub struct CompiledRewriter {
     rules: Vec<(RewriteRule, Option<Regex>)>,
 }
 
+fn rule_would_mutate(body: &Value, rule: &RewriteRule) -> bool {
+    let root = rule.param.split('.').next().unwrap_or("");
+    if root == "model" {
+        return false;
+    }
+    if rule.action == RewriteAction::Set {
+        let Some(target_val) = rule.value.as_ref() else {
+            return false;
+        };
+        return get_path(body, &rule.param) != Some(target_val);
+    }
+    let Some(current) = get_path(body, &rule.param) else {
+        return false;
+    };
+    match rule.action {
+        RewriteAction::Allow => {
+            let Some(map) = body.as_object() else {
+                return false;
+            };
+            match map.get("allowed_openai_params").and_then(|v| v.as_array()) {
+                Some(arr) => !arr.iter().any(|v| v.as_str() == Some(root)),
+                None => true,
+            }
+        }
+        RewriteAction::Drop => true,
+        RewriteAction::Rename => rule.to.as_deref().is_some_and(|to| to != rule.param),
+        RewriteAction::MapValues => {
+            let Some(mapping) = rule.values.as_ref() else {
+                return false;
+            };
+            let lookup = match current {
+                Value::String(s) => std::borrow::Cow::Borrowed(s.as_str()),
+                Value::Bool(b) => std::borrow::Cow::Borrowed(if *b { "true" } else { "false" }),
+                Value::Number(n) => std::borrow::Cow::Owned(n.to_string()),
+                other => std::borrow::Cow::Owned(other.to_string()),
+            };
+            match mapping.get(lookup.as_ref()) {
+                Some(new_val) => new_val.is_null() || new_val != current,
+                None => false,
+            }
+        }
+        RewriteAction::Set => unreachable!(),
+    }
+}
+
 impl CompiledRewriter {
     pub fn compile(rules: &[RewriteRule]) -> Option<Self> {
         let compiled: Vec<(RewriteRule, Option<Regex>)> = rules
@@ -368,6 +413,10 @@ impl CompiledRewriter {
                 if !re.is_match(model_s) {
                     continue;
                 }
+            }
+            let check_target = body.as_ref().unwrap_or(payload);
+            if !rule_would_mutate(check_target, rule) {
+                continue;
             }
             let target = body.get_or_insert_with(|| payload.clone());
             if apply_rule(target, rule) {

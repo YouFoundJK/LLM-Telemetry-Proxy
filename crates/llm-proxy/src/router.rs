@@ -1331,6 +1331,32 @@ impl ModelRouter {
         (active, queued, admitted)
     }
 
+    pub fn prune_expired_caches(&self) {
+        {
+            let guard = self.inner.read();
+            for rule in std::iter::once(&guard.default_rule)
+                .chain(guard.rules.iter().filter(|r| !r.is_default && r.id != "default"))
+            {
+                rule.limiter.sweep_closed_waiters();
+                rule.circuit.prune_expired_unsupported_models();
+            }
+        }
+        let mut guard = self.inner.write();
+        if !guard.rr_counters.is_empty() {
+            guard.rr_counters.clear();
+            guard.rr_counters.shrink_to_fit();
+        }
+    }
+
+    pub fn sweep_closed_waiters(&self) {
+        let guard = self.inner.read();
+        for rule in std::iter::once(&guard.default_rule)
+            .chain(guard.rules.iter().filter(|r| !r.is_default && r.id != "default"))
+        {
+            rule.limiter.sweep_closed_waiters();
+        }
+    }
+
     pub fn get_rule_live(&self, route_id: &str, mask_keys: bool) -> Option<RouteLiveDto> {
         let guard = self.inner.read();
         if route_id == "default" || guard.default_rule.id == route_id {

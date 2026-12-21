@@ -284,6 +284,17 @@ impl CircuitBreaker {
     pub fn unsupported_models_count(&self) -> usize {
         self.inner.lock().unsupported_models.len()
     }
+
+    pub fn prune_expired_unsupported_models(&self) {
+        let now = Instant::now();
+        let mut guard = self.inner.lock();
+        guard.unsupported_models.retain(|_, &mut exp| exp > now);
+        if guard.unsupported_models.capacity() > 64
+            && guard.unsupported_models.len() * 4 < guard.unsupported_models.capacity()
+        {
+            guard.unsupported_models.shrink_to_fit();
+        }
+    }
 }
 
 fn safe_duration_secs(secs: f64) -> Duration {

@@ -55,7 +55,7 @@ Setup is as simple as pointing your API calls to this local proxy (`http://local
   <tr>
     <td width="50%">
       <h3>⚡ Ultra-Low-Footprint Rust Engine</h3>
-      <p>Built from the ground up with <code>tokio</code>, <code>axum</code>, <code>rustls</code>, batched <code>rusqlite</code> WAL, and <code>mimalloc</code> — ~27 MB RSS under 24/7 production load with zero GC pauses.</p>
+      <p>Built from the ground up with <code>tokio</code>, <code>axum</code>, <code>rustls</code>, batched <code>rusqlite</code> WAL, and a tuned low-RSS system allocator (<code>glibc mallopt</code> + post-burst <code>malloc_trim</code>) — minimal RSS under 24/7 production load with zero GC pauses.</p>
     </td>
     <td width="50%">
       <h3>💤 Zero-Idle-RAM Lazy Dashboard</h3>
@@ -139,9 +139,9 @@ curl http://localhost:9090/v1/chat/completions \
 
 ## ⚡ 24/7 Production Engine & `systemd` Deployment
 
-The core proxy (`crates/llm-proxy`) runs as a single static-linked native binary (`target/release/llm-proxy`) with `mimalloc`, `rustls`, `tokio`, and batched SQLite WAL writes:
+The core proxy (`crates/llm-proxy`) runs as a single native binary (`target/release/llm-proxy`) with a tuned low-RSS system allocator (`glibc mallopt` + two-stage post-burst idle cleanup), `rustls`, `tokio`, and batched SQLite WAL writes:
 
-- **~27 MB RAM Footprint**: Zero Python interpreter or GC overhead on the 24/7 inference hot path.
+- **Lavish Under Load, Minimal When Idle**: Uses warm per-core `glibc` arenas and a `4 MiB` SQLite cache while active for peak speed, then deterministically releases cached RAM (`PRAGMA shrink_memory` + cache prune + off-thread `malloc_trim(0)`) once idle.
 - **On-Demand Dashboard (`DashGate`)**: Listens on `:9118` with 0.0 MB idle dashboard RAM; spawns `dashboard/server.py` on demand and reaps it after `600s` of inactivity.
 - **Short-Lived Maintenance Tools**: `dashboard/db_compress.py` (30-day rollup compaction), `dashboard/update_model_costs.py`, and `dashboard/telemetry_query.py` run only on demand.
 
@@ -191,7 +191,7 @@ cargo run --release -p bench-harness -- soak --duration 1800 --warmup 120 --conc
 Run the full verification suite at any time:
 
 ```bash
-# Run both Rust workspace tests (32 tests) and Dashboard/DB compaction tests (35 tests)
+# Run both Rust workspace tests (36 tests) and Dashboard/DB compaction tests (35 tests)
 ./start.sh test
 
 # Or run individually:
