@@ -95,7 +95,10 @@ pub fn normalize_rewrite_rule(mut rule: RewriteRule) -> Option<RewriteRule> {
         return None;
     }
     let root = param.split('.').next().unwrap_or("");
-    if root == "model" {
+    let is_manual_model_rewrite = root == "model"
+        && !rule.source.eq_ignore_ascii_case("auto")
+        && matches!(rule.action, RewriteAction::Set | RewriteAction::MapValues);
+    if root == "model" && !is_manual_model_rewrite {
         return None;
     }
     rule.param = param.clone();
@@ -258,7 +261,10 @@ fn del_path(obj: &mut Value, path: &str) -> bool {
 
 fn apply_rule(body: &mut Value, rule: &RewriteRule) -> bool {
     let root = rule.param.split('.').next().unwrap_or("");
-    if root == "model" {
+    let is_manual_model_rewrite = root == "model"
+        && !rule.source.eq_ignore_ascii_case("auto")
+        && matches!(rule.action, RewriteAction::Set | RewriteAction::MapValues);
+    if root == "model" && !is_manual_model_rewrite {
         return false;
     }
     if rule.action == RewriteAction::Set {
@@ -337,7 +343,10 @@ pub struct CompiledRewriter {
 
 fn rule_would_mutate(body: &Value, rule: &RewriteRule) -> bool {
     let root = rule.param.split('.').next().unwrap_or("");
-    if root == "model" {
+    let is_manual_model_rewrite = root == "model"
+        && !rule.source.eq_ignore_ascii_case("auto")
+        && matches!(rule.action, RewriteAction::Set | RewriteAction::MapValues);
+    if root == "model" && !is_manual_model_rewrite {
         return false;
     }
     if rule.action == RewriteAction::Set {
@@ -428,6 +437,71 @@ impl CompiledRewriter {
         } else {
             body.map(|b| (b, fired))
         }
+    }
+
+    pub fn rewrite_model_for_decision(&self, payload: &mut Value, model: Option<&str>) -> bool {
+        if !payload.is_object() || self.rules.is_empty() {
+            return false;
+        }
+        let model_s = model.unwrap_or("");
+        let mut changed = false;
+        for (rule, mre) in &self.rules {
+            if rule.param != "model"
+                || rule.source.eq_ignore_ascii_case("auto")
+                || !matches!(rule.action, RewriteAction::Set | RewriteAction::MapValues)
+            {
+                continue;
+            }
+            if let Some(re) = mre {
+                if !re.is_match(model_s) {
+                    continue;
+                }
+            }
+            if let Some(obj) = payload.as_object_mut() {
+                if let Some(top_model) = obj.get("model").and_then(|v| v.as_str()) {
+                    if let Some(mapped) = map_model_value(top_model, rule) {
+                        obj.insert("model".to_string(), Value::String(mapped));
+                        changed = true;
+                    }
+                }
+                if let Some(Value::Array(reqs)) = obj.get_mut("requests") {
+                    for item in reqs {
+                        if let Some(item_obj) = item.as_object_mut() {
+                            if let Some(req_model) = item_obj.get("model").and_then(|v| v.as_str())
+                            {
+                                if let Some(mapped) = map_model_value(req_model, rule) {
+                                    item_obj.insert("model".to_string(), Value::String(mapped));
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        changed
+    }
+}
+
+fn map_model_value(current: &str, rule: &RewriteRule) -> Option<String> {
+    match rule.action {
+        RewriteAction::Set => {
+            let target = rule.value.as_ref()?.as_str()?.trim();
+            if target.is_empty() || target == current {
+                None
+            } else {
+                Some(target.to_string())
+            }
+        }
+        RewriteAction::MapValues => {
+            let mapped = rule.values.as_ref()?.get(current)?.as_str()?.trim();
+            if mapped.is_empty() || mapped == current {
+                None
+            } else {
+                Some(mapped.to_string())
+            }
+        }
+        _ => None,
     }
 }
 

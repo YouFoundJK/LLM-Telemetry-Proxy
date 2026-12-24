@@ -17,9 +17,10 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use bytes::Bytes;
 use proxy_types::{
-    build_upstream_url, calculate_retry_delay, classify_endpoint, inject_stream_options_fast,
-    extract_usage_from_value, is_quota_exhaustion, scan_request_meta_fast, BudgetStatusDto,
-    CallType, RewriteAction, RewriteRule, DEFAULT_UPSTREAM_URL,
+    build_upstream_url, calculate_retry_delay, classify_endpoint,
+    extract_decision_model_and_tokens, extract_usage_from_value, inject_stream_options_fast,
+    is_quota_exhaustion, scan_request_meta_fast, BudgetStatusDto, CallType, RewriteAction,
+    RewriteRule, DEFAULT_UPSTREAM_URL,
 };
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -29,6 +30,101 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
+
+fn default_decision_model() -> String {
+    std::env::var("LLM_PROXY_DECISION_MODEL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "vllm-sr-d3-flash".to_string())
+}
+
+fn rewrite_decision_body(
+    forward_body: &Bytes,
+    route_res: &RouteCandidate,
+    resolved_base: &str,
+    method: &Method,
+    routing_model: Option<&str>,
+) -> Option<Bytes> {
+    if forward_body.is_empty() {
+        return None;
+    }
+    let has_upstream_model = route_res.upstream_model.is_some();
+    let has_rewriter = route_res.rewriter.is_some();
+    let is_vllm_pt = resolved_base.trim_end_matches('/').ends_with("/vllm")
+        && *method == Method::POST;
+    if !has_upstream_model && !has_rewriter && !is_vllm_pt {
+        return None;
+    }
+
+    let mut val = serde_json::from_slice::<Value>(forward_body).ok()?;
+    if !val.is_object() {
+        return None;
+    }
+
+    let mut changed = false;
+    let mut mapped_top_model: Option<String> = None;
+
+    if let Some(ref target_model) = route_res.upstream_model {
+        let trimmed = target_model.trim();
+        if !trimmed.is_empty() {
+            if let Some(obj) = val.as_object_mut() {
+                if let Some(cur) = obj.get("model").and_then(|v| v.as_str()) {
+                    if cur != trimmed {
+                        obj.insert("model".to_string(), Value::String(trimmed.to_string()));
+                        changed = true;
+                    }
+                    mapped_top_model = Some(trimmed.to_string());
+                }
+                if let Some(Value::Array(reqs)) = obj.get_mut("requests") {
+                    for item in reqs {
+                        if let Some(item_obj) = item.as_object_mut() {
+                            if let Some(cur) = item_obj.get("model").and_then(|v| v.as_str()) {
+                                if cur != trimmed {
+                                    item_obj.insert(
+                                        "model".to_string(),
+                                        Value::String(trimmed.to_string()),
+                                    );
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if let Some(ref rw) = route_res.rewriter {
+        if rw.rewrite_model_for_decision(&mut val, routing_model) {
+            changed = true;
+        }
+    }
+
+    if is_vllm_pt {
+        if let Some(obj) = val.as_object_mut() {
+            let needs_top_model = obj
+                .get("model")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true);
+            if needs_top_model {
+                if let Some(inject) = mapped_top_model
+                    .or_else(|| route_res.upstream_model.clone())
+                    .or_else(|| routing_model.map(ToString::to_string))
+                {
+                    obj.insert("model".to_string(), Value::String(inject));
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    if !changed {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(forward_body.len() + 64);
+    serde_json::to_writer(&mut buf, &val).ok()?;
+    Some(Bytes::from(buf))
+}
 
 #[derive(Clone)]
 struct ErrorSnapshot {
@@ -78,12 +174,21 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> R
         .await;
     }
 
-    let scan = scan_request_meta_fast(&body_bytes);
+    let is_decision = call_type == CallType::Decision;
+    let scan = if is_decision {
+        proxy_types::FastRequestScan::default()
+    } else {
+        scan_request_meta_fast(&body_bytes)
+    };
     let mut meta = scan.meta;
     let mut forward_body = body_bytes;
     let mut payload_val: Option<Value> = None;
 
-    if meta.is_stream && !meta.has_stream_options && scan.is_json_object {
+    if is_decision {
+        let (dec_model, dec_tokens) = extract_decision_model_and_tokens(&forward_body, uri.query());
+        meta.model = dec_model.or_else(|| Some(default_decision_model()));
+        meta.estimated_input_tokens = dec_tokens;
+    } else if meta.is_stream && !meta.has_stream_options && scan.is_json_object {
         if !scan.has_stream_options_key {
             if let Some(spliced) = inject_stream_options_fast(&forward_body) {
                 forward_body = Bytes::from(spliced);
@@ -225,7 +330,24 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> R
         let mut route_payload: Option<Value> = None;
         let mut route_body = forward_body.clone();
         let mut applied_rewrites: Vec<RewriteRule> = Vec::new();
-        if let Some(ref rw) = route_res.rewriter {
+        if is_decision {
+            if let Some(rewritten) = rewrite_decision_body(
+                &forward_body,
+                &route_res,
+                &resolved_base,
+                &method,
+                model.as_deref(),
+            ) {
+                route_body = rewritten;
+                state.tlog(&format!(
+                    "[telemetry] [DECISION REWRITE] req_id={} model={} route='{}' upstream_model={}",
+                    req_id,
+                    model.as_deref().unwrap_or("None"),
+                    route_res.route_name,
+                    route_res.upstream_model.as_deref().unwrap_or("auto")
+                ));
+            }
+        } else if let Some(ref rw) = route_res.rewriter {
             if payload_val.is_none() && !forward_body.is_empty() {
                 payload_val = serde_json::from_slice::<Value>(&forward_body).ok();
             }
@@ -607,7 +729,7 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> R
                                             let out_b = redact_error_body(&state, &pe.body);
                                             return build_axum_response(pe.status, p_hdrs, out_b);
                                         }
-                                    } else {
+                                    } else if !is_decision {
                                         let fixes = if (repair_count as usize) < MAX_REPAIRS_PER_ROUTE {
                                             suggest_fixes(&perr, rpayload, &repair_tried, model.as_deref())
                                         } else {
@@ -671,14 +793,20 @@ pub async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> R
                         }
 
                         if !repair_needed {
-                            let (b_needed, b_delay, b_reason) = evaluate_retry_condition(
-                                Some(status_u16),
-                                Some(&resp_hdrs),
-                                resp_json.as_ref(),
-                                Some(&resp_text_cow),
-                                attempt,
-                                &route_res.retry_policy,
-                            );
+                            let skip_body_retry = (is_decision || matches!(resp_json, Some(Value::Array(_))))
+                                && (200..300).contains(&status_u16);
+                            let (b_needed, b_delay, b_reason) = if skip_body_retry {
+                                (false, 0.0, None)
+                            } else {
+                                evaluate_retry_condition(
+                                    Some(status_u16),
+                                    Some(&resp_hdrs),
+                                    resp_json.as_ref(),
+                                    Some(&resp_text_cow),
+                                    attempt,
+                                    &route_res.retry_policy,
+                                )
+                            };
                             let (is_q, q_reason) = is_quota_exhaustion(
                                 Some(status_u16),
                                 resp_json.as_ref(),

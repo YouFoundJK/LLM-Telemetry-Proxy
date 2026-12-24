@@ -47,6 +47,12 @@ pub fn build_proxy_router(state: Arc<AppState>) -> Router {
             get(inspector::handle_token_budget_get).post(inspector::handle_token_budget_save),
         )
         .route("/v1/{*tail}", any(forwarder::handle_proxy))
+        .route("/api/info", any(forwarder::handle_proxy))
+        .route("/systemone", post(forwarder::handle_proxy))
+        .route("/systemone/batch", post(forwarder::handle_proxy))
+        .route("/systemduo", post(forwarder::handle_proxy))
+        .route("/decisions", post(forwarder::handle_proxy))
+        .route("/decisions/batch", post(forwarder::handle_proxy))
         .route("/health", get(inspector::handle_health))
         .route("/", get(inspector::handle_health))
         .layer(middleware::from_fn_with_state(

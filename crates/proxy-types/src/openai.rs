@@ -607,17 +607,140 @@ fn count_str_or_array_len(val: &Value) -> usize {
     }
 }
 
+fn extract_model_from_query(query: Option<&str>) -> Option<String> {
+    let q = query?.trim().trim_start_matches('?');
+    if q.is_empty() {
+        return None;
+    }
+    for pair in q.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        if k == "model" {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(percent_decode_simple(trimmed));
+            }
+        }
+    }
+    None
+}
+
+fn percent_decode_simple(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub fn extract_decision_model_and_tokens(
+    body: &[u8],
+    query: Option<&str>,
+) -> (Option<String>, Option<i64>) {
+    let mut model: Option<String> = None;
+    let mut chars_len: usize = 0;
+
+    if !body.is_empty() {
+        if let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(body) {
+            if let Some(m) = obj
+                .get("model")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                model = Some(m.to_string());
+            } else if let Some(Value::Array(reqs)) = obj.get("requests") {
+                for item in reqs {
+                    if let Some(m) = item
+                        .get("model")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        model = Some(m.to_string());
+                        break;
+                    }
+                }
+            }
+
+            if let Some(state_val) = obj.get("state") {
+                chars_len = chars_len.saturating_add(match state_val {
+                    Value::String(s) => s.len(),
+                    other => other.to_string().len(),
+                });
+            }
+            if let Some(states_val) = obj.get("states") {
+                chars_len = chars_len.saturating_add(match states_val {
+                    Value::String(s) => s.len(),
+                    other => other.to_string().len(),
+                });
+            }
+            if let Some(reqs_val) = obj.get("requests") {
+                chars_len = chars_len.saturating_add(reqs_val.to_string().len());
+            }
+        }
+    }
+
+    if model.is_none() {
+        model = extract_model_from_query(query);
+    }
+
+    let est_tokens = if chars_len > 0 {
+        Some(((chars_len / 4) as i64).max(1))
+    } else {
+        None
+    };
+
+    (model, est_tokens)
+}
+
 pub fn extract_usage_from_usage_obj(usage_val: &Value) -> UsageInfo {
     let Some(u) = usage_val.as_object() else {
         return UsageInfo::default();
     };
-    let prompt_tokens = u.get("prompt_tokens").and_then(|v| v.as_i64());
-    let completion_tokens = u.get("completion_tokens").and_then(|v| v.as_i64());
+    let prompt_tokens = u
+        .get("prompt_tokens")
+        .or_else(|| u.get("input_tokens"))
+        .and_then(|v| v.as_i64());
+    let completion_tokens = u
+        .get("completion_tokens")
+        .or_else(|| u.get("output_tokens"))
+        .and_then(|v| v.as_i64());
     let reasoning_tokens = u
         .get("completion_tokens_details")
         .and_then(|d| d.as_object())
         .and_then(|d| d.get("reasoning_tokens"))
         .and_then(|v| v.as_i64())
+        .or_else(|| {
+            u.get("output_tokens_details")
+                .and_then(|d| d.as_object())
+                .and_then(|d| d.get("reasoning_tokens"))
+                .and_then(|v| v.as_i64())
+        })
         .or_else(|| u.get("reasoning_tokens").and_then(|v| v.as_i64()));
 
     UsageInfo {
@@ -628,9 +751,47 @@ pub fn extract_usage_from_usage_obj(usage_val: &Value) -> UsageInfo {
 }
 
 pub fn extract_usage_from_value(val: &Value) -> UsageInfo {
-    match val.get("usage") {
-        Some(u) => extract_usage_from_usage_obj(u),
-        None => UsageInfo::default(),
+    if let Some(u) = val.get("usage") {
+        return extract_usage_from_usage_obj(u);
+    }
+    let items: Option<&Vec<Value>> = match val {
+        Value::Array(arr) => Some(arr),
+        Value::Object(obj) => obj
+            .get("results")
+            .or_else(|| obj.get("responses"))
+            .and_then(|v| v.as_array()),
+        _ => None,
+    };
+    let Some(arr) = items else {
+        return UsageInfo::default();
+    };
+    let mut prompt_sum: i64 = 0;
+    let mut completion_sum: i64 = 0;
+    let mut reasoning_sum: i64 = 0;
+    let mut has_prompt = false;
+    let mut has_completion = false;
+    let mut has_reasoning = false;
+    for item in arr {
+        if let Some(u) = item.get("usage") {
+            let info = extract_usage_from_usage_obj(u);
+            if let Some(p) = info.prompt_tokens {
+                prompt_sum = prompt_sum.saturating_add(p);
+                has_prompt = true;
+            }
+            if let Some(c) = info.completion_tokens {
+                completion_sum = completion_sum.saturating_add(c);
+                has_completion = true;
+            }
+            if let Some(r) = info.reasoning_tokens {
+                reasoning_sum = reasoning_sum.saturating_add(r);
+                has_reasoning = true;
+            }
+        }
+    }
+    UsageInfo {
+        prompt_tokens: has_prompt.then_some(prompt_sum),
+        completion_tokens: has_completion.then_some(completion_sum),
+        reasoning_tokens: has_reasoning.then_some(reasoning_sum),
     }
 }
 
@@ -682,5 +843,34 @@ mod tests {
         assert!(!s_bad.is_json_object);
         assert!(inject_stream_options_fast(bad).is_none());
         assert!(!scan_request_meta_fast(b"{invalid").is_json_object);
+    }
+
+    #[test]
+    fn test_decision_model_extraction_and_usage() {
+        let nested = br#"{"requests":[{"model":"vllm-sr-d3-flash","state":"hello world"},{"model":"vllm-sr-d3-flash","state":"bye"}]}"#;
+        let (m, tok) = extract_decision_model_and_tokens(nested, None);
+        assert_eq!(m.as_deref(), Some("vllm-sr-d3-flash"));
+        assert!(tok.unwrap_or(0) > 0);
+
+        let states_only = br#"{"states":["alpha beta","gamma delta"]}"#;
+        let (m2, tok2) = extract_decision_model_and_tokens(states_only, None);
+        assert_eq!(m2, None);
+        assert!(tok2.unwrap_or(0) > 0);
+
+        let (m3, _) = extract_decision_model_and_tokens(b"", Some("foo=1&model=vllm-sr%2Fd3-flash"));
+        assert_eq!(m3.as_deref(), Some("vllm-sr/d3-flash"));
+
+        let usage_single: Value = serde_json::from_str(r#"{"usage":{"input_tokens":120,"output_tokens":5}}"#).unwrap();
+        let u1 = extract_usage_from_value(&usage_single);
+        assert_eq!(u1.prompt_tokens, Some(120));
+        assert_eq!(u1.completion_tokens, Some(5));
+
+        let usage_batch: Value = serde_json::from_str(
+            r#"[{"usage":{"input_tokens":10,"output_tokens":2}},{"usage":{"input_tokens":20,"output_tokens":3}}]"#,
+        )
+        .unwrap();
+        let u2 = extract_usage_from_value(&usage_batch);
+        assert_eq!(u2.prompt_tokens, Some(30));
+        assert_eq!(u2.completion_tokens, Some(5));
     }
 }

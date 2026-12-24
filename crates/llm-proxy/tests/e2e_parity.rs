@@ -343,3 +343,295 @@ async fn test_e2e_429_circuit_breaker_and_sse_retry() {
 
     h.mock.shutdown();
 }
+
+#[tokio::test]
+async fn test_e2e_decision_api_raw_forwarding_and_model_rewrite() {
+    use axum::extract::State as AxumState;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::routing::{get, post};
+    use axum::Router;
+    use parking_lot::Mutex;
+
+    type CapturedCall = (String, Option<String>, Option<Value>);
+
+    #[derive(Clone, Default)]
+    struct CaptureState {
+        calls: Arc<Mutex<Vec<CapturedCall>>>,
+    }
+
+    async fn mock_api_info(
+        AxumState(st): AxumState<CaptureState>,
+        headers: HeaderMap,
+    ) -> impl IntoResponse {
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        st.calls.lock().push(("/api/info".to_string(), auth, None));
+        (
+            StatusCode::OK,
+            axum::Json(json!({"service": "vllm-sr", "version": "3.0.0"})),
+        )
+    }
+
+    async fn mock_systemone(
+        AxumState(st): AxumState<CaptureState>,
+        headers: HeaderMap,
+        axum::Json(body): axum::Json<Value>,
+    ) -> impl IntoResponse {
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        st.calls
+            .lock()
+            .push(("/v1/systemone".to_string(), auth, Some(body.clone())));
+        if body.get("trigger_422").is_some() {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                axum::Json(json!({
+                    "detail": [{"loc": ["body", "custom_field"], "msg": "Extra inputs are not permitted", "type": "extra_forbidden"}]
+                })),
+            );
+        }
+        (
+            StatusCode::OK,
+            axum::Json(json!({
+                "id": "dec_1",
+                "object": "structured_decision",
+                "model": body.get("model"),
+                "answers": {"ok": {"type": "noul", "noul": 0.9}},
+                "usage": {"input_tokens": 25, "output_tokens": 0},
+                "diagnostics": {"raw": true}
+            })),
+        )
+    }
+
+    async fn mock_systemone_batch(
+        AxumState(st): AxumState<CaptureState>,
+        headers: HeaderMap,
+        axum::Json(body): axum::Json<Value>,
+    ) -> impl IntoResponse {
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        st.calls
+            .lock()
+            .push(("/v1/systemone/batch".to_string(), auth, Some(body.clone())));
+        (
+            StatusCode::OK,
+            axum::Json(json!({
+                "results": [
+                    {"id": "b1", "usage": {"input_tokens": 11, "output_tokens": 1}},
+                    {"id": "b2", "usage": {"input_tokens": 14, "output_tokens": 2}}
+                ]
+            })),
+        )
+    }
+
+    async fn mock_systemduo(
+        AxumState(st): AxumState<CaptureState>,
+        headers: HeaderMap,
+        axum::Json(body): axum::Json<Value>,
+    ) -> impl IntoResponse {
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        st.calls
+            .lock()
+            .push(("/v1/systemduo".to_string(), auth, Some(body)));
+        (
+            StatusCode::OK,
+            axum::Json(json!({"duo": true, "usage": {"input_tokens": 10, "output_tokens": 3}})),
+        )
+    }
+
+    let cap = CaptureState::default();
+    let vllm_sr_app = Router::new()
+        .route("/api/info", get(mock_api_info))
+        .route("/v1/systemone", post(mock_systemone))
+        .route("/v1/systemone/batch", post(mock_systemone_batch))
+        .route("/v1/systemduo", post(mock_systemduo))
+        .with_state(cap.clone());
+    let vllm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let vllm_addr = vllm_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(vllm_listener, vllm_sr_app).await;
+    });
+
+    async fn mock_litellm_reject() -> impl IntoResponse {
+        (
+            StatusCode::BAD_REQUEST,
+            [("x-litellm-version", "1.108.33")],
+            axum::Json(json!({"error": {"message": "litellm.BadRequestError: DecisionsRequestBody"}})),
+        )
+    }
+    let litellm_app = Router::new()
+        .fallback(mock_litellm_reject);
+    let litellm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let litellm_addr = litellm_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(litellm_listener, litellm_app).await;
+    });
+
+    let h = setup_harness(480_000_000, Some("ci:sk-proxy-dec-1234567890"), 0).await;
+    let route_cfg = json!({
+        "default_route": {
+            "id": "default",
+            "name": "LiteLLM Default",
+            "pattern": ".*",
+            "exclude_pattern": "vllm-sr-d3-flash",
+            "upstream_url": format!("http://{litellm_addr}/v1"),
+            "api_key": "sk-litellm-secret-000000",
+            "enabled": true,
+            "priority": 0,
+            "max_concurrent": 4,
+            "is_default": true
+        },
+        "routes": [
+            {
+                "id": "route_vllm_sr",
+                "name": "Direct vLLM-SR",
+                "pattern": "^vllm-sr-d3-flash$",
+                "upstream_url": format!("http://{vllm_addr}/v1"),
+                "upstream_model": "d3-flash",
+                "api_key": "sk-vllm-sr-secret-999999",
+                "enabled": true,
+                "priority": 50,
+                "max_concurrent": 4,
+                "retry_policy": {"enabled": false, "max_retries": 0},
+                "is_default": false
+            }
+        ]
+    });
+    let save_resp = h
+        .client
+        .post(format!("{}/v1/routes", h.proxy_url))
+        .bearer_auth("sk-proxy-dec-1234567890")
+        .json(&route_cfg)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(save_resp.status(), 200);
+
+    // 1. GET /api/info (no body) -> routed by path to Direct vLLM-SR
+    let r_info = h
+        .client
+        .get(format!("{}/api/info", h.proxy_url))
+        .bearer_auth("sk-proxy-dec-1234567890")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_info.status(), 200);
+    assert!(r_info.headers().get("x-litellm-version").is_none());
+    let j_info: Value = r_info.json().await.unwrap();
+    assert_eq!(j_info["service"], "vllm-sr");
+
+    // 2. POST /v1/systemone/batch (nested requests[*].model) -> model rewritten to d3-flash
+    let r_batch = h
+        .client
+        .post(format!("{}/v1/systemone/batch", h.proxy_url))
+        .bearer_auth("sk-proxy-dec-1234567890")
+        .json(&json!({
+            "requests": [
+                {"model": "vllm-sr-d3-flash", "state": "one", "custom_flag": true},
+                {"model": "vllm-sr-d3-flash", "state": "two", "custom_flag": false}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_batch.status(), 200);
+    assert!(r_batch.headers().get("x-litellm-version").is_none());
+
+    // 3. POST /v1/systemone/batch (states-only, no model) -> routed by path to Direct vLLM-SR
+    let r_states = h
+        .client
+        .post(format!("{}/v1/systemone/batch", h.proxy_url))
+        .bearer_auth("sk-proxy-dec-1234567890")
+        .json(&json!({"states": ["alpha", "beta"], "questions": {"q": {"type": "noul"}}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_states.status(), 200);
+    assert!(r_states.headers().get("x-litellm-version").is_none());
+
+    // 4. POST /v1/systemone (exact 422 passthrough, no auto-repair stripping)
+    let r_422 = h
+        .client
+        .post(format!("{}/v1/systemone", h.proxy_url))
+        .bearer_auth("sk-proxy-dec-1234567890")
+        .json(&json!({
+            "model": "vllm-sr-d3-flash",
+            "trigger_422": true,
+            "custom_field": "preserve-me"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_422.status(), 422);
+    assert!(r_422.headers().get("x-litellm-version").is_none());
+    let j_422: Value = r_422.json().await.unwrap();
+    assert_eq!(j_422["detail"][0]["type"], "extra_forbidden");
+
+    // 5. POST /v1/systemduo
+    let r_duo = h
+        .client
+        .post(format!("{}/v1/systemduo", h.proxy_url))
+        .bearer_auth("sk-proxy-dec-1234567890")
+        .json(&json!({"model": "vllm-sr-d3-flash", "state": "dual"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_duo.status(), 200);
+    assert!(r_duo.headers().get("x-litellm-version").is_none());
+
+    // Verify captured upstream calls
+    {
+        let calls = cap.calls.lock();
+        assert_eq!(calls.len(), 5);
+        for (path, auth, _) in calls.iter() {
+            assert_eq!(
+                auth.as_deref(),
+                Some("Bearer sk-vllm-sr-secret-999999"),
+                "upstream auth missing for {path}"
+            );
+        }
+        // Check batch nested model rewrite & field preservation
+        let batch_body = calls[1].2.as_ref().unwrap();
+        assert_eq!(batch_body["requests"][0]["model"], "d3-flash");
+        assert_eq!(batch_body["requests"][1]["model"], "d3-flash");
+        assert_eq!(batch_body["requests"][0]["custom_flag"], true);
+        // Check 422 body preserved custom_field and rewrote top-level model
+        let err_body = calls[3].2.as_ref().unwrap();
+        assert_eq!(err_body["model"], "d3-flash");
+        assert_eq!(err_body["custom_field"], "preserve-me");
+        // Check systemduo rewrote model
+        assert_eq!(calls[4].2.as_ref().unwrap()["model"], "d3-flash");
+    }
+
+    // Verify SQLite telemetry recorded call_type = "decision" and summed batch tokens
+    h.db_writer.flush().await;
+    let conn = Connection::open(&h.db_path).unwrap();
+    let dec_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM api_calls WHERE call_type = 'decision'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(dec_count, 5);
+    let batch_in: Option<i64> = conn
+        .query_row(
+            "SELECT input_tokens FROM api_calls WHERE endpoint = '/v1/systemone/batch' ORDER BY id ASC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(batch_in, Some(25));
+
+    h.mock.shutdown();
+}

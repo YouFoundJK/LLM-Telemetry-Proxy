@@ -680,7 +680,7 @@ read_proxy_access_key() {
     local env_file="$REPO_ROOT/.env"
     [[ -f "$env_file" ]] || return 0
     local raw=""
-    raw=$(grep -E '^(LLM_PROXY_ACCESS_KEYS|LLM_PROXY_API_KEY)=' "$env_file" 2>/dev/null | head -n1 | cut -d= -f2- || true)
+    raw=$(grep -E '^(LLM_PROXY_ACCESS_KEYS|LLM_PROXY_API_KEY|LLM_PROXY_UNIV_KEY)=' "$env_file" 2>/dev/null | head -n1 | cut -d= -f2- || true)
     raw="${raw%\"}"
     raw="${raw#\"}"
     raw="${raw%\'}"
@@ -756,6 +756,45 @@ stop_pid_gracefully() {
         kill -KILL "$pid" 2>/dev/null || true
         sleep 0.2
     fi
+}
+
+restart_systemd_service() {
+    local interactive="${1:-false}"
+    local mem_prof="${2:-preserve}"
+
+    build_rust_binary false false "$interactive" "$mem_prof" || return 1
+
+    info "Restarting systemd service llm-proxy-rust ($SYSTEMD_SCOPE)..."
+    if [[ "$SYSTEMD_SCOPE" == "user" ]]; then
+        systemctl --user restart llm-proxy-rust || return 1
+    else
+        sudo systemctl restart llm-proxy-rust || return 1
+    fi
+
+    local i=0 ready=false
+    while (( i < 20 )); do
+        check_systemd_service
+        local code
+        code=$(probe_proxy_health_code)
+        if [[ "$SYSTEMD_ACTIVE" == true ]] && is_pid_alive "${SYSTEMD_MAIN_PID:-}" && [[ "$code" == "200" || "$code" == "401" ]]; then
+            ready=true
+            break
+        fi
+        sleep 0.25
+        i=$((i + 1))
+    done
+
+    if [[ "$ready" != true ]]; then
+        err "Systemd service 'llm-proxy-rust' failed to become ready. Recent logs:"
+        if [[ "$SYSTEMD_SCOPE" == "user" ]]; then
+            journalctl --user -u llm-proxy-rust -n 25 --no-pager 2>/dev/null || tail -n 25 "$PROXY_LOG_FILE" 2>/dev/null || true
+        else
+            journalctl -u llm-proxy-rust -n 25 --no-pager 2>/dev/null || tail -n 25 "$PROXY_LOG_FILE" 2>/dev/null || true
+        fi
+        return 1
+    fi
+
+    ok "Systemd service 'llm-proxy-rust' active (PID $SYSTEMD_MAIN_PID, RSS $(get_proc_rss_mb "$SYSTEMD_MAIN_PID")) on http://localhost:$PROXY_PORT"
 }
 
 stop_all_services() {
@@ -1251,13 +1290,20 @@ run_interactive_menu() {
                 acquire_lock
                 build_rust_binary true false true
                 refresh_runtime_state
-                if (( ${#RUST_PIDS[@]} > 0 )); then
+                if (( ${#RUST_PIDS[@]} > 0 )) || [[ "$SYSTEMD_ACTIVE" == true ]]; then
                     local ans=""
-                    read -r -p "Rust proxy is running. Restart with newly built binary? [Y/n]: " ans || return 0
-                    if [[ ! "$ans" =~ ^[Nn]$ ]]; then
-                        local keep_dash="$RUST_HAS_DASH_GATE"
-                        stop_all_services false
-                        start_rust_engine "$keep_dash" false true
+                    if [[ "$SYSTEMD_ACTIVE" == true ]]; then
+                        read -r -p "systemd service 'llm-proxy-rust' is active. Restart it with newly built binary? [Y/n]: " ans || return 0
+                        if [[ ! "$ans" =~ ^[Nn]$ ]]; then
+                            restart_systemd_service true preserve
+                        fi
+                    else
+                        read -r -p "Rust proxy is running. Restart with newly built binary? [Y/n]: " ans || return 0
+                        if [[ ! "$ans" =~ ^[Nn]$ ]]; then
+                            local keep_dash="$RUST_HAS_DASH_GATE"
+                            stop_all_services false
+                            start_rust_engine "$keep_dash" false true
+                        fi
                     fi
                 fi
                 return 0
@@ -1296,13 +1342,20 @@ run_interactive_menu() {
                 acquire_lock
                 build_rust_binary true false true true
                 refresh_runtime_state
-                if (( ${#RUST_PIDS[@]} > 0 )); then
+                if (( ${#RUST_PIDS[@]} > 0 )) || [[ "$SYSTEMD_ACTIVE" == true ]]; then
                     local ans=""
-                    read -r -p "Rust proxy is running. Restart with memory-profiler binary? [Y/n]: " ans || return 0
-                    if [[ ! "$ans" =~ ^[Nn]$ ]]; then
-                        local keep_dash="$RUST_HAS_DASH_GATE"
-                        stop_all_services false
-                        start_rust_engine "$keep_dash" false true true
+                    if [[ "$SYSTEMD_ACTIVE" == true ]]; then
+                        read -r -p "systemd service 'llm-proxy-rust' is active. Restart it with memory-profiler binary? [Y/n]: " ans || return 0
+                        if [[ ! "$ans" =~ ^[Nn]$ ]]; then
+                            restart_systemd_service true true
+                        fi
+                    else
+                        read -r -p "Rust proxy is running. Restart with memory-profiler binary? [Y/n]: " ans || return 0
+                        if [[ ! "$ans" =~ ^[Nn]$ ]]; then
+                            local keep_dash="$RUST_HAS_DASH_GATE"
+                            stop_all_services false
+                            start_rust_engine "$keep_dash" false true true
+                        fi
                     fi
                 fi
                 return 0
@@ -1395,6 +1448,11 @@ handle_rust_cmd() {
             ;;
         restart)
             acquire_lock
+            refresh_runtime_state
+            if [[ "$SYSTEMD_ACTIVE" == true ]]; then
+                restart_systemd_service false "$mem_prof"
+                return $?
+            fi
             local with_dash=true
             [[ "$no_dash" == true ]] && with_dash=false
             start_rust_engine "$with_dash" true false "$mem_prof"
@@ -1521,6 +1579,10 @@ main() {
         restart)
             acquire_lock
             refresh_runtime_state
+            if [[ "$SYSTEMD_ACTIVE" == true ]]; then
+                restart_systemd_service false preserve
+                return $?
+            fi
             local cur
             cur=$(detect_current_mode)
             case "$cur" in

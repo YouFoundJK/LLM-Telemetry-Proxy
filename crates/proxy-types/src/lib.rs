@@ -8,8 +8,9 @@ pub use budget::{
     DEFAULT_DAILY_TOKEN_LIMIT,
 };
 pub use openai::{
-    extract_request_meta, extract_usage_from_usage_obj, extract_usage_from_value,
-    inject_stream_options_fast, scan_request_meta_fast, FastRequestScan, RequestMeta, UsageInfo,
+    extract_decision_model_and_tokens, extract_request_meta, extract_usage_from_usage_obj,
+    extract_usage_from_value, inject_stream_options_fast, scan_request_meta_fast, FastRequestScan,
+    RequestMeta, UsageInfo,
 };
 pub use routes::{
     build_upstream_url, calculate_retry_delay, is_quota_exhaustion, looks_masked, mask_api_key,
@@ -18,5 +19,6 @@ pub use routes::{
     DEFAULT_UPSTREAM_URL, QUOTA_ERROR_PATTERNS,
 };
 pub use telemetry::{
-    classify_endpoint, utc_iso_now, ApiCallRecord, CallType, ModelMapping, ProxyCallRecord,
+    classify_endpoint, is_decision_endpoint, utc_iso_now, ApiCallRecord, CallType, ModelMapping,
+    ProxyCallRecord,
 };

@@ -10,6 +10,7 @@ use std::time::SystemTime;
 #[serde(rename_all = "snake_case")]
 pub enum CallType {
     Chat,
+    Decision,
     Embedding,
     ModelList,
     ModelInfo,
@@ -22,6 +23,7 @@ impl CallType {
     pub fn as_str(&self) -> &'static str {
         match self {
             CallType::Chat => "chat",
+            CallType::Decision => "decision",
             CallType::Embedding => "embedding",
             CallType::ModelList => "model_list",
             CallType::ModelInfo => "model_info",
@@ -39,8 +41,38 @@ impl CallType {
     }
 }
 
+pub fn is_decision_endpoint(path: &str) -> bool {
+    let trimmed = if path.len() > 1 {
+        path.trim_end_matches('/')
+    } else {
+        path
+    };
+    matches!(
+        trimmed,
+        "/v1/systemone"
+            | "/systemone"
+            | "/v1/systemone/batch"
+            | "/systemone/batch"
+            | "/v1/systemduo"
+            | "/systemduo"
+            | "/v1/decisions"
+            | "/decisions"
+            | "/v1/decisions/batch"
+            | "/decisions/batch"
+            | "/api/info"
+            | "/v1/info"
+    ) || trimmed.starts_with("/v1/systemone/")
+        || trimmed.starts_with("/systemone/")
+        || trimmed.starts_with("/v1/systemduo/")
+        || trimmed.starts_with("/systemduo/")
+        || trimmed.starts_with("/v1/decisions/")
+        || trimmed.starts_with("/decisions/")
+}
+
 pub fn classify_endpoint(path: &str) -> CallType {
-    if path.contains("/chat/completions") || path.contains("/completions") {
+    if is_decision_endpoint(path) {
+        CallType::Decision
+    } else if path.contains("/chat/completions") || path.contains("/completions") {
         CallType::Chat
     } else if path.contains("/embeddings") {
         CallType::Embedding
@@ -240,4 +272,34 @@ fn parse_mapping_obj(obj: &serde_json::Map<String, Value>) -> HashMap<String, Ma
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_decision_endpoint_classification() {
+        for path in [
+            "/v1/systemone",
+            "/systemone",
+            "/v1/systemone/batch",
+            "/systemone/batch",
+            "/v1/systemone/batch/",
+            "/v1/systemduo",
+            "/systemduo",
+            "/v1/decisions",
+            "/v1/decisions/batch",
+            "/api/info",
+            "/v1/info",
+        ] {
+            assert!(is_decision_endpoint(path), "expected decision: {path}");
+            assert_eq!(classify_endpoint(path), CallType::Decision, "path: {path}");
+        }
+        assert!(!CallType::Decision.is_simple_forward());
+        assert_eq!(CallType::Decision.as_str(), "decision");
+        assert!(!is_decision_endpoint("/v1/chat/completions"));
+        assert!(!is_decision_endpoint("/v1/models"));
+        assert_eq!(classify_endpoint("/v1/chat/completions"), CallType::Chat);
+    }
 }

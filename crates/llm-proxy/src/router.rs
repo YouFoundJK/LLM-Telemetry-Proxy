@@ -39,6 +39,7 @@ pub struct RouteCandidate {
     pub is_default: bool,
     pub pattern_matched: String,
     pub exclude_pattern: Option<String>,
+    pub upstream_model: Option<String>,
     pub max_concurrent: usize,
     pub slot_cooldown_ms: u64,
     pub max_rpm: i64,
@@ -75,6 +76,7 @@ pub struct ModelRouteRule {
     pub retry_policy: RetryPolicy,
     pub circuit_breaker: CircuitBreakerConfig,
     pub exclude_pattern: Option<String>,
+    pub upstream_model: Option<String>,
     pub request_rewrites: Vec<RewriteRule>,
     pub rewriter: Option<Arc<CompiledRewriter>>,
     pub is_default: bool,
@@ -131,6 +133,12 @@ impl ModelRouteRule {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        let upstream_model = dto
+            .upstream_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let fallback_upstream_url = dto
             .fallback_upstream_url
             .as_deref()
@@ -180,6 +188,7 @@ impl ModelRouteRule {
             retry_policy,
             circuit_breaker,
             exclude_pattern,
+            upstream_model,
             request_rewrites,
             rewriter,
             is_default,
@@ -257,6 +266,7 @@ impl ModelRouteRule {
             retry_policy: self.retry_policy.clone(),
             circuit_breaker: self.circuit_breaker.clone(),
             exclude_pattern: self.exclude_pattern.clone(),
+            upstream_model: self.upstream_model.clone(),
             request_rewrites: self.request_rewrites.clone(),
             is_default: self.is_default,
         }
@@ -287,6 +297,7 @@ impl ModelRouteRule {
             retry_policy: self.retry_policy.clone(),
             circuit_breaker: self.circuit_breaker.clone(),
             exclude_pattern: self.exclude_pattern.clone(),
+            upstream_model: self.upstream_model.clone(),
             request_rewrites: self.request_rewrites.clone(),
             is_default: self.is_default,
             circuit_state: self.circuit.get_state().as_str().to_string(),
@@ -310,6 +321,7 @@ impl ModelRouteRule {
             is_default: self.is_default,
             pattern_matched: self.pattern.clone(),
             exclude_pattern: self.exclude_pattern.clone(),
+            upstream_model: self.upstream_model.clone(),
             max_concurrent: self.max_concurrent,
             slot_cooldown_ms: self.slot_cooldown_ms,
             max_rpm: self.max_rpm,

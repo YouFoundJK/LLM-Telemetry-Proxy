@@ -90,7 +90,8 @@ def normalize_rewrite_rule(rule: Any) -> Optional[Dict[str, Any]]:
     if not param or action not in VALID_ACTIONS:
         return None
     root = param.split(".", 1)[0]
-    if root in ("model",):
+    source = "auto" if str(rule.get("source", "manual")).lower() == "auto" else "manual"
+    if root in ("model",) and not (source != "auto" and action in ("set", "map_values")):
         return None
 
     out: Dict[str, Any] = {
@@ -333,6 +334,7 @@ class ModelRouteRule:
         is_default: bool = False,
         api_key_env: Optional[str] = None,
         request_rewrites: Optional[List[Dict[str, Any]]] = None,
+        upstream_model: Optional[str] = None,
     ):
         self.id = str(id) if id else f"route_{uuid.uuid4().hex[:8]}"
         self.api_key_env = str(api_key_env).strip() if is_valid_env_name(api_key_env) else None
@@ -354,6 +356,7 @@ class ModelRouteRule:
         self.retry_policy = normalize_retry_policy(retry_policy)
         self.circuit_breaker = normalize_circuit_breaker(circuit_breaker)
         self.exclude_pattern = str(exclude_pattern).strip() if exclude_pattern and str(exclude_pattern).strip() else None
+        self.upstream_model = str(upstream_model).strip() if upstream_model and str(upstream_model).strip() else None
         self.is_default = bool(is_default) or (self.id == "default")
 
         self._compiled: Optional[re.Pattern] = None
@@ -418,6 +421,7 @@ class ModelRouteRule:
             "retry_policy": self.retry_policy,
             "circuit_breaker": self.circuit_breaker,
             "exclude_pattern": self.exclude_pattern,
+            "upstream_model": self.upstream_model,
             "request_rewrites": [dict(r) for r in self.request_rewrites],
             "is_default": self.is_default,
         }
@@ -443,6 +447,7 @@ class ModelRouteRule:
             "retry_policy": self.retry_policy,
             "circuit_breaker": self.circuit_breaker,
             "exclude_pattern": self.exclude_pattern,
+            "upstream_model": self.upstream_model,
             "request_rewrites": [dict(r) for r in self.request_rewrites],
             "is_default": self.is_default,
             "circuit_state": "CLOSED",
@@ -603,6 +608,7 @@ class ModelRouter:
                 circuit_breaker=self.default_circuit_breaker,
                 exclude_pattern=def_source.get("exclude_pattern"),
                 request_rewrites=def_source.get("request_rewrites"),
+                upstream_model=def_source.get("upstream_model"),
                 is_default=True,
             )
             self.default_rule._secret_dirty = def_dirty
@@ -633,6 +639,7 @@ class ModelRouter:
                     circuit_breaker=r.get("circuit_breaker"),
                     exclude_pattern=r.get("exclude_pattern"),
                     request_rewrites=r.get("request_rewrites"),
+                    upstream_model=r.get("upstream_model"),
                     is_default=False,
                 )
                 rule._secret_dirty = dirty

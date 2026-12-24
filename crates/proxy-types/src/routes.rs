@@ -273,6 +273,8 @@ pub struct RouteConfigDto {
     pub retry_policy: RetryPolicy,
     pub circuit_breaker: CircuitBreakerConfig,
     pub exclude_pattern: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_model: Option<String>,
     pub request_rewrites: Vec<RewriteRule>,
     pub is_default: bool,
 }
@@ -296,6 +298,7 @@ impl Default for RouteConfigDto {
             retry_policy: RetryPolicy::default(),
             circuit_breaker: CircuitBreakerConfig::default(),
             exclude_pattern: None,
+            upstream_model: None,
             request_rewrites: Vec::new(),
             is_default: false,
         }
@@ -322,6 +325,8 @@ pub struct RouteLiveDto {
     pub retry_policy: RetryPolicy,
     pub circuit_breaker: CircuitBreakerConfig,
     pub exclude_pattern: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_model: Option<String>,
     pub request_rewrites: Vec<RewriteRule>,
     pub is_default: bool,
     pub circuit_state: String,
@@ -349,6 +354,12 @@ pub fn build_upstream_url(upstream_base: &str, path: &str) -> String {
     if base.ends_with("/v1") && req_path.starts_with("/v1/") {
         format!("{base}{}", &req_path[3..])
     } else if base.ends_with("/v1") && req_path == "/v1" {
+        base.to_string()
+    } else if base.ends_with("/v1") && req_path.starts_with("/api/") {
+        format!("{}{req_path}", &base[..base.len() - 3])
+    } else if base.ends_with("/vllm") && req_path.starts_with("/v1/") {
+        format!("{base}{}", &req_path[3..])
+    } else if base.ends_with("/vllm") && req_path == "/v1" {
         base.to_string()
     } else {
         format!("{base}{req_path}")
@@ -476,4 +487,33 @@ pub fn is_quota_exhaustion(
         }
     }
     (false, String::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_build_upstream_url_decision_and_vllm() {
+        assert_eq!(
+            build_upstream_url("http://127.0.0.1:8004/v1", "/v1/systemone/batch"),
+            "http://127.0.0.1:8004/v1/systemone/batch"
+        );
+        assert_eq!(
+            build_upstream_url("http://127.0.0.1:8004/v1", "/api/info"),
+            "http://127.0.0.1:8004/api/info"
+        );
+        assert_eq!(
+            build_upstream_url("https://llm.ai.e-infra.cz/vllm", "/v1/systemone/batch"),
+            "https://llm.ai.e-infra.cz/vllm/systemone/batch"
+        );
+        assert_eq!(
+            build_upstream_url("https://llm.ai.e-infra.cz/vllm", "/v1/systemone"),
+            "https://llm.ai.e-infra.cz/vllm/systemone"
+        );
+        assert_eq!(
+            build_upstream_url("https://llm.ai.e-infra.cz/v1", "/v1/chat/completions"),
+            "https://llm.ai.e-infra.cz/v1/chat/completions"
+        );
+    }
 }
