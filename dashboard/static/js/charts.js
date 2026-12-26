@@ -1117,8 +1117,19 @@ const TelemetryCharts = (() => {
     }
   }
 
+  function clearAnalyzerCharts() {
+    if (instances.hourlyVolume) { instances.hourlyVolume.destroy(); instances.hourlyVolume = null; }
+    if (instances.hourlyLatency) { instances.hourlyLatency.destroy(); instances.hourlyLatency = null; }
+    if (instances.analyzerTokenTrend) { instances.analyzerTokenTrend.destroy(); instances.analyzerTokenTrend = null; }
+    if (instances.analyzerAvgToken) { instances.analyzerAvgToken.destroy(); instances.analyzerAvgToken = null; }
+  }
+
   function renderCostCharts(calls, modelCosts, timeRange = null, isUserFiltered = false) {
-    if (!calls || !calls.length) return;
+    if (!calls || !calls.length) {
+      if (instances.costOverTime) { instances.costOverTime.destroy(); instances.costOverTime = null; }
+      if (instances.costShare) { instances.costShare.destroy(); instances.costShare = null; }
+      return;
+    }
     renderCostOverTimeChart(calls, timeRange, isUserFiltered);
     renderCostShareChart(calls, isUserFiltered);
   }
@@ -1322,6 +1333,7 @@ const TelemetryCharts = (() => {
     getModelColor,
     COLORS,
     renderAnalyzerCharts,
+    clearAnalyzerCharts,
     renderCostCharts,
     renderTokenChart,
     prepareModelSeries,

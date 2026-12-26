@@ -442,18 +442,21 @@ const UI = (() => {
     if (!tbody) return;
 
     if (!calls || !calls.length) {
-      tbody.innerHTML = '<tr><td colspan="11" class="loading" style="text-align:center;">No recent telemetry entries match current filters.</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="12" class="loading" style="text-align:center;">No recent telemetry entries match current filters.</td></tr>';
       return;
     }
 
     // Sort calls data array on client side for immediate interaction
     const sorted = [...calls].sort((a, b) => {
-      let av = a[sortCol];
-      let bv = b[sortCol];
-      if (av === null || av === undefined) return sortDir === 'asc' ? -1 : 1;
-      if (bv === null || bv === undefined) return sortDir === 'asc' ? 1 : -1;
-      
-      if (typeof av === 'number') {
+      const av = a[sortCol];
+      const bv = b[sortCol];
+      const aEmpty = av === null || av === undefined || av === '';
+      const bEmpty = bv === null || bv === undefined || bv === '';
+      if (aEmpty && bEmpty) return 0;
+      if (aEmpty) return sortDir === 'asc' ? -1 : 1;
+      if (bEmpty) return sortDir === 'asc' ? 1 : -1;
+
+      if (typeof av === 'number' && typeof bv === 'number') {
         return sortDir === 'asc' ? av - bv : bv - av;
       }
       return sortDir === 'asc' ? String(av).localeCompare(String(bv)) : String(bv).localeCompare(String(av));
@@ -478,10 +481,7 @@ const UI = (() => {
       const statusTagClass = isErr ? 'tag-error' : (c.status_code >= 200 && c.status_code < 300) ? 'tag-success' : 'tag-warning';
       const statusText = c.status_code || (isErr ? 'ERR' : '?');
 
-      let routeName = c.route_name || '';
-      if (!routeName && c.model && window.resolveRouteForModel && window.State?.routesConfig) {
-        routeName = window.resolveRouteForModel(c.model, window.State.routesConfig) || '';
-      }
+      const routeName = c.route_name || '';
 
       let errorCellHtml = '';
       if (isErr) {
@@ -493,15 +493,16 @@ const UI = (() => {
         
         errorCellHtml = `
           <div class="error-cell-wrapper" title="${escapeHtml(hoverDetails)}">
-            ${routeName 
-              ? `<span class="tag tag-provider tag-provider-err" title="Failed Route: ${escapeHtml(routeName)}">${escapeHtml(routeName)}</span>` 
-              : `<span class="tag tag-provider tag-provider-neutral" title="Route Unassigned / Unknown">Unknown Route</span>`}
             <span class="error-text-detail">${escapeHtml(errorMsg)}</span>
           </div>
         `;
       } else {
         errorCellHtml = '<span style="color:var(--text-dim); font-size:11px;">—</span>';
       }
+
+      const routeCellHtml = routeName
+        ? `<span class="tag tag-provider ${isErr ? 'tag-provider-err' : 'tag-provider-success'}" title="${escapeHtml(routeName)}">${escapeHtml(routeName)}</span>`
+        : `<span class="tag tag-provider tag-provider-neutral" title="Route Unassigned / Unknown">—</span>`;
 
       const cnt = (c.calls_count !== undefined && c.calls_count !== null) ? c.calls_count : 1;
       const rollupBadge = cnt > 1
@@ -517,6 +518,7 @@ const UI = (() => {
         <td>${formatShortDate(c.timestamp)}${rollupBadge}</td>
         <td><span class="tag ${getModelClass(c.model)}">${c.model || 'System / Non-Inference'}</span></td>
         <td><span class="tag tag-other">${c.call_type || 'chat'}</span></td>
+        <td>${routeCellHtml}</td>
         <td class="num">${formatNum(c.input_tokens)}</td>
         <td class="num">${formatNum(c.output_tokens)}</td>
         <td class="num">${formatMs(c.ttfb_ms)}</td>
@@ -780,114 +782,246 @@ const UI = (() => {
   }
 
   /**
-   * Set Up Custom Checkbox Dropdown for Model Selections
+   * Bind single-listener open/close toggle for a custom multi-select dropdown wrapper.
    */
-  function setupCustomDropdown(availableModels, onSelectionChange, initialSelected = null) {
-    const trigger = document.getElementById('modelSelectTrigger');
-    const dropdown = document.getElementById('modelDropdown');
-    const wrapper = document.querySelector('.custom-select-wrapper');
-    if (!trigger || !dropdown || !wrapper) return;
+  function bindDropdownToggle(wrapperId, triggerId) {
+    const trigger = document.getElementById(triggerId);
+    const wrapper = document.getElementById(wrapperId);
+    if (!trigger || !wrapper || trigger._hasDropdownToggle) return;
 
-    // Toggle dropdown open/close (ensure single listener)
-    if (!trigger._hasDropdownToggle) {
-      trigger._hasDropdownToggle = true;
-      trigger.addEventListener('click', (e) => {
-        e.stopPropagation();
-        wrapper.classList.toggle('open');
+    trigger._hasDropdownToggle = true;
+    trigger.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const willOpen = !wrapper.classList.contains('open');
+      document.querySelectorAll('.custom-select-wrapper.open').forEach(el => {
+        if (el !== wrapper) el.classList.remove('open');
       });
+      wrapper.classList.toggle('open', willOpen);
+    });
 
-      // Close when clicking outside
-      document.addEventListener('click', (e) => {
-        if (!wrapper.contains(e.target)) {
-          wrapper.classList.remove('open');
-        }
-      });
+    document.addEventListener('click', (e) => {
+      if (!wrapper.contains(e.target)) {
+        wrapper.classList.remove('open');
+      }
+    });
+  }
+
+  /**
+   * Shared Multi-Select Checkbox Dropdown Controller.
+   * Keeps `selectedState` strictly synchronized on every click (`null` = All / unfiltered).
+   */
+  function setupMultiSelectDropdown({
+    wrapperId,
+    triggerId,
+    dropdownId,
+    allLabel,
+    selectAllBtnId,
+    selectAllChkId,
+    optionClass,
+    dataAttr,
+    idPrefix,
+    singular,
+    plural,
+    showSingleItemName = false,
+    emptyText = '',
+    sortItems = (arr) => [...arr].sort(),
+    renderLabel,
+    items,
+    onSelectionChange,
+    initialSelected = null
+  }) {
+    const trigger = document.getElementById(triggerId);
+    const dropdown = document.getElementById(dropdownId);
+    const wrapper = document.getElementById(wrapperId);
+    if (!trigger || !dropdown || !wrapper) return null;
+
+    bindDropdownToggle(wrapperId, triggerId);
+
+    const normalizeItems = (arr) => sortItems([...new Set((arr || []).filter(Boolean))]);
+    let currentItems = normalizeItems(items);
+
+    // If initialSelected is provided while items haven't loaded yet, defer pruning until first non-empty updateItems().
+    let pendingInitial = null;
+    let selectedState = null;
+    if (Array.isArray(initialSelected) && initialSelected.length > 0) {
+      if (currentItems.length === 0) {
+        pendingInitial = [...initialSelected];
+      } else {
+        const valid = initialSelected.filter(v => currentItems.includes(v));
+        selectedState = (valid.length > 0 && valid.length < currentItems.length) ? valid : null;
+      }
     }
 
-    // Populates options list
+    function getSelectedValues() {
+      const checkedInputs = dropdown.querySelectorAll(`.${optionClass} input[type="checkbox"]:checked`);
+      return Array.from(checkedInputs).map(i => i.value);
+    }
+
+    function getActiveSelection() {
+      const itemChecks = dropdown.querySelectorAll(`.${optionClass} input[type="checkbox"]`);
+      const checked = getSelectedValues();
+      if (itemChecks.length === 0 || checked.length === 0 || checked.length === itemChecks.length) {
+        return [];
+      }
+      return checked;
+    }
+
     function rebuild() {
-      const checkAllDefault = (initialSelected === null);
-      
+      const checkAllDefault = (selectedState === null);
+
       let optionsHtml = `
-        <div class="custom-option select-all-btn" id="selectAllModelsBtn">
-          <input type="checkbox" id="chk_all_models">
-          <span>All Models</span>
+        <div class="custom-option select-all-btn" id="${selectAllBtnId}">
+          <input type="checkbox" id="${selectAllChkId}">
+          <span>${escapeHtml(allLabel)}</span>
         </div>
       `;
 
-      optionsHtml += availableModels.map(m => {
-        const isChecked = (checkAllDefault || (Array.isArray(initialSelected) && initialSelected.includes(m))) ? 'checked' : '';
-        const escM = escapeHtml(m);
-        return `
-          <div class="custom-option model-option" data-model="${escM}">
-            <input type="checkbox" id="chk_${escM}" value="${escM}" ${isChecked}>
-            <span class="tag ${getModelClass(m)}">${escM}</span>
-          </div>
-        `;
-      }).join('');
+      if (currentItems.length === 0 && emptyText) {
+        optionsHtml += `<div class="custom-option" style="color: var(--text-dim); cursor: default; padding: 8px 12px;">${escapeHtml(emptyText)}</div>`;
+      } else {
+        optionsHtml += currentItems.map((val, idx) => {
+          const isChecked = (checkAllDefault || (Array.isArray(selectedState) && selectedState.includes(val))) ? 'checked' : '';
+          const escVal = escapeHtml(val);
+          return `
+            <div class="custom-option ${optionClass}" ${dataAttr}="${escVal}">
+              <input type="checkbox" id="${idPrefix}_${idx}" value="${escVal}" ${isChecked}>
+              ${renderLabel(val)}
+            </div>
+          `;
+        }).join('');
+      }
 
       dropdown.innerHTML = optionsHtml;
 
-      // Event listener inside options
-      const checkAll = document.getElementById('chk_all_models');
-      const itemChecks = dropdown.querySelectorAll('.model-option input[type="checkbox"]');
+      const checkAll = document.getElementById(selectAllChkId);
+      const itemChecks = dropdown.querySelectorAll(`.${optionClass} input[type="checkbox"]`);
 
-      // Sync visual trigger text
       function updateTriggerText() {
         const checkedOptions = Array.from(itemChecks).filter(i => i.checked);
         if (checkedOptions.length === 0 || checkedOptions.length === itemChecks.length) {
-          trigger.textContent = 'All Models';
-          checkAll.checked = (checkedOptions.length === itemChecks.length);
+          trigger.textContent = allLabel;
+          if (checkAll) checkAll.checked = (itemChecks.length > 0 && checkedOptions.length === itemChecks.length);
+        } else if (showSingleItemName && checkedOptions.length === 1) {
+          trigger.textContent = checkedOptions[0].value;
+          if (checkAll) checkAll.checked = false;
         } else {
-          trigger.textContent = `${checkedOptions.length} Model${checkedOptions.length > 1 ? 's' : ''}`;
-          checkAll.checked = false;
+          trigger.textContent = `${checkedOptions.length} ${checkedOptions.length > 1 ? plural : singular}`;
+          if (checkAll) checkAll.checked = false;
         }
+        trigger.title = trigger.textContent;
       }
 
-      // Option row click
       dropdown.querySelectorAll('.custom-option').forEach(opt => {
+        if (!opt.querySelector('input[type="checkbox"]')) return;
         opt.addEventListener('click', (e) => {
           e.stopPropagation();
           const chk = opt.querySelector('input[type="checkbox"]');
-          
-          // If they didn't click the checkbox directly, toggle it
           if (e.target !== chk) {
             chk.checked = !chk.checked;
           }
-
-          if (opt.id === 'selectAllModelsBtn') {
-            itemChecks.forEach(i => i.checked = chk.checked);
+          if (opt.id === selectAllBtnId) {
+            itemChecks.forEach(i => { i.checked = chk.checked; });
           }
-          
+
+          const checked = getSelectedValues();
+          selectedState = (checked.length === 0 || checked.length === itemChecks.length) ? null : checked;
+          pendingInitial = null;
+
           updateTriggerText();
-          onSelectionChange(getSelectedModels());
+          if (typeof onSelectionChange === 'function') {
+            onSelectionChange(getActiveSelection());
+          }
         });
       });
 
       updateTriggerText();
     }
 
-    function getSelectedModels() {
-      const checkedInputs = dropdown.querySelectorAll('.model-option input[type="checkbox"]:checked');
-      return Array.from(checkedInputs).map(i => i.value);
-    }
+    function updateItems(newItems) {
+      const nextItems = normalizeItems(newItems);
+      const unchanged = nextItems.length === currentItems.length && nextItems.every((v, idx) => v === currentItems[idx]);
+      if (unchanged) return;
 
-    function updateModels(newAvailableModels) {
-      const currentSelected = getSelectedModels();
-      if (currentSelected.length > 0 && currentSelected.length < availableModels.length) {
-        initialSelected = currentSelected;
-      } else if (currentSelected.length === availableModels.length && availableModels.length > 0) {
-        initialSelected = null;
+      if (pendingInitial !== null && nextItems.length > 0) {
+        const valid = pendingInitial.filter(v => nextItems.includes(v));
+        selectedState = (valid.length > 0 && valid.length < nextItems.length) ? valid : null;
+        pendingInitial = null;
+      } else if (selectedState !== null) {
+        const valid = selectedState.filter(v => nextItems.includes(v));
+        selectedState = (valid.length > 0 && valid.length < nextItems.length) ? valid : null;
       }
-      availableModels = (newAvailableModels || []).filter(Boolean);
+
+      currentItems = nextItems;
       rebuild();
     }
 
     rebuild();
 
     return {
-      getSelectedModels,
-      updateModels
+      getSelectedValues,
+      getActiveSelection,
+      updateItems
+    };
+  }
+
+  /**
+   * Set Up Custom Checkbox Dropdown for Model Selections
+   */
+  function setupCustomDropdown(availableModels, onSelectionChange, initialSelected = null) {
+    const inst = setupMultiSelectDropdown({
+      wrapperId: 'modelSelectWrapper',
+      triggerId: 'modelSelectTrigger',
+      dropdownId: 'modelDropdown',
+      allLabel: 'All Models',
+      selectAllBtnId: 'selectAllModelsBtn',
+      selectAllChkId: 'chk_all_models',
+      optionClass: 'model-option',
+      dataAttr: 'data-model',
+      idPrefix: 'chk_model',
+      singular: 'Model',
+      plural: 'Models',
+      showSingleItemName: false,
+      renderLabel: (m) => `<span class="tag ${getModelClass(m)}">${escapeHtml(m)}</span>`,
+      items: availableModels,
+      onSelectionChange,
+      initialSelected
+    });
+    if (!inst) return;
+    return {
+      getSelectedModels: inst.getSelectedValues,
+      updateModels: inst.updateItems
+    };
+  }
+
+  /**
+   * Set Up Custom Checkbox Dropdown for Route Selections
+   */
+  function setupRouteDropdown(availableRoutes, onSelectionChange, initialSelected = null) {
+    const inst = setupMultiSelectDropdown({
+      wrapperId: 'routeSelectWrapper',
+      triggerId: 'routeSelectTrigger',
+      dropdownId: 'routeDropdown',
+      allLabel: 'All Routes',
+      selectAllBtnId: 'selectAllRoutesBtn',
+      selectAllChkId: 'chk_all_routes',
+      optionClass: 'route-option',
+      dataAttr: 'data-route',
+      idPrefix: 'chk_route',
+      singular: 'Route',
+      plural: 'Routes',
+      showSingleItemName: true,
+      emptyText: 'No routes detected yet',
+      sortItems: (arr) => [...arr].sort((a, b) => a.localeCompare(b)),
+      renderLabel: (r) => `<span class="tag tag-provider tag-provider-success">${escapeHtml(r)}</span>`,
+      items: availableRoutes,
+      onSelectionChange,
+      initialSelected
+    });
+    if (!inst) return null;
+    return {
+      getSelectedRoutes: inst.getSelectedValues,
+      getActiveFilterRoutes: inst.getActiveSelection,
+      updateRoutes: inst.updateItems
     };
   }
   /**
@@ -2238,7 +2372,9 @@ const UI = (() => {
     renderCallsTable,
     renderModelTable,
     renderGroupedTable,
+    bindDropdownToggle,
     setupCustomDropdown,
+    setupRouteDropdown,
     renderPerformanceAnalyzer,
     formatCost,
     renderCostSummary,

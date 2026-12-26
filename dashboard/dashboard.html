@@ -92,6 +92,17 @@
           </div>
         </div>
 
+        <!-- Custom Multi-select Dropdown for Routes -->
+        <div class="filter-item">
+          <label>Route selection</label>
+          <div class="custom-select-wrapper" id="routeSelectWrapper">
+            <div class="custom-select-trigger" id="routeSelectTrigger">All Routes</div>
+            <div class="custom-select-dropdown" id="routeDropdown">
+              <!-- Checkboxes dynamically populated in ui.js -->
+            </div>
+          </div>
+        </div>
+
         <!-- Combined Date Range Picker -->
         <div class="filter-item">
           <label>Date Range</label>
@@ -307,6 +318,7 @@
                 <th data-sort="timestamp">Time</th>
                 <th data-sort="model">Model</th>
                 <th data-sort="call_type">Type</th>
+                <th data-sort="route_name">Route</th>
                 <th data-sort="input_tokens" class="num">Input</th>
                 <th data-sort="output_tokens" class="num">Output</th>
                 <th data-sort="ttfb_ms" class="num">TTFB</th>

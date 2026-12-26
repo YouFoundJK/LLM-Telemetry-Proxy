@@ -255,6 +255,7 @@ def get_db_path() -> Path:
 _metadata_cache = {
     "models": None,
     "types": None,
+    "routes": None,
     "last_fetched": 0.0
 }
 
@@ -445,6 +446,115 @@ def _expand_model_filter_lower(models: list[str], mapping: dict) -> list[str]:
     return list(dict.fromkeys(x for x in expanded if x))
 
 
+def _get_table_columns(conn: sqlite3.Connection, table_name: str) -> set:
+    """Return the set of column names for a SQLite table, or empty set on error."""
+    try:
+        rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+        return {c[1] for c in rows}
+    except sqlite3.OperationalError:
+        return set()
+
+
+def _build_common_filters(request: web.Request, mapping: dict, has_route: bool) -> tuple:
+    """Build parameterized WHERE clauses shared by /api/query and /api/query/bulk."""
+    where_parts = []
+    params = []
+
+    models = request.query.getall("model", None)
+    if models:
+        expanded_models = _expand_model_filter_lower(models, mapping)
+        if expanded_models:
+            placeholders = ",".join("?" for _ in expanded_models)
+            where_parts.append(f"LOWER(model) IN ({placeholders})")
+            params.extend(expanded_models)
+
+    call_types = request.query.getall("call_type", None)
+    if call_types:
+        placeholders = ",".join("?" for _ in call_types)
+        where_parts.append(f"call_type IN ({placeholders})")
+        params.extend(call_types)
+
+    routes = [r for r in request.query.getall("route", []) if r]
+    if routes:
+        if has_route:
+            placeholders = ",".join("?" for _ in routes)
+            where_parts.append(f"route_name IN ({placeholders})")
+            params.extend(routes)
+        else:
+            where_parts.append("1=0")
+
+    from_ts = _normalize_iso_utc_micros(request.query.get("from"))
+    if from_ts:
+        where_parts.append("timestamp >= ?")
+        params.append(from_ts)
+
+    to_ts = _normalize_iso_utc_micros(request.query.get("to"))
+    if to_ts:
+        where_parts.append("timestamp <= ?")
+        params.append(to_ts)
+
+    errors_only = request.query.get("errors_only")
+    if errors_only and errors_only.lower() in ("1", "true", "yes"):
+        where_parts.append(
+            "((error IS NOT NULL AND error != '') OR (status_code IS NOT NULL AND (status_code < 200 OR status_code >= 300)))"
+        )
+
+    return where_parts, params
+
+
+def _get_available_metadata(conn: sqlite3.Connection, mapping: dict, has_route: bool) -> tuple:
+    """Return cached (available_models, available_types, available_routes), refreshing every 30s."""
+    now_ts = datetime.now().timestamp()
+    if (
+        _metadata_cache["models"] is None
+        or _metadata_cache["routes"] is None
+        or (now_ts - _metadata_cache["last_fetched"] > 30.0)
+    ):
+        try:
+            models_avail = conn.execute(
+                "SELECT DISTINCT model FROM api_calls WHERE model IS NOT NULL AND (COALESCE(calls_count, 1) > 0 OR COALESCE(input_tokens, 0) > 0 OR COALESCE(output_tokens, 0) > 0) ORDER BY model"
+            ).fetchall()
+            mapped_models = set()
+            for r in models_avail:
+                if r["model"]:
+                    target = mapping.get(r["model"].lower().strip())
+                    if isinstance(target, dict):
+                        for v in target.values():
+                            if v:
+                                mapped_models.add(v)
+                    elif isinstance(target, str):
+                        mapped_models.add(target)
+                    elif isinstance(target, list):
+                        for v in target:
+                            if v:
+                                mapped_models.add(v)
+                    else:
+                        mapped_models.add(r["model"])
+            _metadata_cache["models"] = sorted([m for m in mapped_models if m])
+
+            types_avail = conn.execute(
+                "SELECT DISTINCT call_type FROM api_calls WHERE call_type IS NOT NULL ORDER BY call_type"
+            ).fetchall()
+            _metadata_cache["types"] = [r["call_type"] for r in types_avail if r["call_type"]]
+
+            if has_route:
+                routes_avail = conn.execute(
+                    "SELECT DISTINCT route_name FROM api_calls WHERE route_name IS NOT NULL AND route_name != '' ORDER BY route_name"
+                ).fetchall()
+                _metadata_cache["routes"] = [r["route_name"] for r in routes_avail if r["route_name"]]
+            else:
+                _metadata_cache["routes"] = []
+            _metadata_cache["last_fetched"] = now_ts
+        except Exception:
+            pass
+
+    return (
+        _metadata_cache["models"] or [],
+        _metadata_cache["types"] or [],
+        _metadata_cache["routes"] or [],
+    )
+
+
 async def handle_query(request: web.Request) -> web.Response:
     """GET /api/query — flexible query with filters."""
     try:
@@ -458,37 +568,10 @@ async def handle_query(request: web.Request) -> web.Response:
     mapping = load_model_mapping()
 
     try:
-        where_parts = []
-        params = []
+        avail_cols = _get_table_columns(conn, "api_calls")
+        has_route = "route_name" in avail_cols
 
-        models = request.query.getall("model", None)
-        if models:
-            expanded_models = _expand_model_filter_lower(models, mapping)
-            if expanded_models:
-                placeholders = ",".join("?" for _ in expanded_models)
-                where_parts.append(f"LOWER(model) IN ({placeholders})")
-                params.extend(expanded_models)
-
-        call_types = request.query.getall("call_type", None)
-        if call_types:
-            placeholders = ",".join("?" * len(call_types))
-            where_parts.append(f"call_type IN ({placeholders})")
-            params.extend(call_types)
-
-        from_ts = _normalize_iso_utc_micros(request.query.get("from"))
-        if from_ts:
-            where_parts.append("timestamp >= ?")
-            params.append(from_ts)
-
-        to_ts = _normalize_iso_utc_micros(request.query.get("to"))
-        if to_ts:
-            where_parts.append("timestamp <= ?")
-            params.append(to_ts)
-
-        errors_only = request.query.get("errors_only")
-        if errors_only and errors_only.lower() in ("1", "true", "yes"):
-            where_parts.append("((error IS NOT NULL AND error != '') OR (status_code IS NOT NULL AND (status_code < 200 OR status_code >= 300)))")
-
+        where_parts, params = _build_common_filters(request, mapping, has_route)
         where_clause = " AND ".join(where_parts) if where_parts else "1=1"
         group_by = request.query.get("group_by")
         limit = int(request.query.get("limit", 1000))
@@ -672,44 +755,21 @@ async def handle_query(request: web.Request) -> web.Response:
         """, params).fetchone()
         result["summary"] = dict(summary) if summary else {}
 
-        # Available models and types (cached in-memory for 30 seconds)
-        now_ts = datetime.now().timestamp()
-        if _metadata_cache["models"] is None or (now_ts - _metadata_cache["last_fetched"] > 30.0):
-            try:
-                models_avail = conn.execute(
-                    "SELECT DISTINCT model FROM api_calls WHERE model IS NOT NULL AND (COALESCE(calls_count, 1) > 0 OR COALESCE(input_tokens, 0) > 0 OR COALESCE(output_tokens, 0) > 0) ORDER BY model"
-                ).fetchall()
-                mapped_models = set()
-                for r in models_avail:
-                    if r["model"]:
-                        target = mapping.get(r["model"].lower().strip())
-                        if isinstance(target, dict):
-                            for v in target.values():
-                                if v:
-                                    mapped_models.add(v)
-                        elif isinstance(target, str):
-                            mapped_models.add(target)
-                        elif isinstance(target, list):
-                            for v in target:
-                                if v:
-                                    mapped_models.add(v)
-                        else:
-                            mapped_models.add(r["model"])
-                _metadata_cache["models"] = sorted([m for m in mapped_models if m])
+        # Available models, types, and routes (cached in-memory for 30 seconds)
+        avail_models, avail_types, avail_routes = _get_available_metadata(conn, mapping, has_route)
+        result["available_models"] = avail_models
+        result["available_types"] = avail_types
+        result["available_routes"] = avail_routes
 
-                types_avail = conn.execute(
-                    "SELECT DISTINCT call_type FROM api_calls WHERE call_type IS NOT NULL ORDER BY call_type"
-                ).fetchall()
-                _metadata_cache["types"] = [r["call_type"] for r in types_avail if r["call_type"]]
-                _metadata_cache["last_fetched"] = now_ts
-            except Exception:
-                pass
-
-        result["available_models"] = _metadata_cache["models"] or []
-        result["available_types"] = _metadata_cache["types"] or []
-
-        # Proxy stats for cross-checking
+        # Proxy stats for cross-checking (check proxy_calls schema independently)
         try:
+            proxy_has_route = "route_name" in _get_table_columns(conn, "proxy_calls")
+            if proxy_has_route == has_route:
+                proxy_where_clause, proxy_params = where_clause, params
+            else:
+                proxy_where_parts, proxy_params = _build_common_filters(request, mapping, proxy_has_route)
+                proxy_where_clause = " AND ".join(proxy_where_parts) if proxy_where_parts else "1=1"
+
             proxy_stats = conn.execute(f"""
                 SELECT
                     SUM(COALESCE(calls_count, 1)) as total_calls,
@@ -718,8 +778,8 @@ async def handle_query(request: web.Request) -> web.Response:
                     SUM(CASE WHEN logged = 0 THEN COALESCE(calls_count, 1) ELSE 0 END) as unlogged_calls,
                     MIN(timestamp) as started_at,
                     MAX(timestamp) as last_call
-                FROM proxy_calls WHERE {where_clause}
-            """, params).fetchone()
+                FROM proxy_calls WHERE {proxy_where_clause}
+            """, proxy_params).fetchone()
             result["proxy_stats"] = dict(proxy_stats) if proxy_stats else None
 
             try:
@@ -728,8 +788,8 @@ async def handle_query(request: web.Request) -> web.Response:
                            SUM(COALESCE(calls_count, 1)) as calls,
                            SUM(CASE WHEN (error IS NOT NULL AND error != '') OR (status_code IS NOT NULL AND (status_code < 200 OR status_code >= 300)) THEN COALESCE(calls_count, 1) ELSE 0 END) as errors,
                            SUM(CASE WHEN logged = 1 THEN COALESCE(calls_count, 1) ELSE 0 END) as logged
-                    FROM proxy_calls WHERE {where_clause} GROUP BY call_type ORDER BY calls DESC
-                """, params).fetchall()
+                    FROM proxy_calls WHERE {proxy_where_clause} GROUP BY call_type ORDER BY calls DESC
+                """, proxy_params).fetchall()
                 result["proxy_breakdown"] = [dict(r) for r in type_breakdown]
             except sqlite3.OperationalError:
                 result["proxy_breakdown"] = []
@@ -763,6 +823,9 @@ async def handle_query_bulk(request: web.Request) -> web.Response:
     mapping = load_model_mapping()
 
     try:
+        avail_cols = _get_table_columns(conn, "api_calls")
+        has_route = "route_name" in avail_cols
+
         where_parts = []
         params = []
 
@@ -779,41 +842,12 @@ async def handle_query_bulk(request: web.Request) -> web.Response:
             where_parts.append("timestamp > ?")
             params.append(since_ts)
 
-        from_ts = _normalize_iso_utc_micros(request.query.get("from"))
-        if from_ts:
-            where_parts.append("timestamp >= ?")
-            params.append(from_ts)
-
-        to_ts = _normalize_iso_utc_micros(request.query.get("to"))
-        if to_ts:
-            where_parts.append("timestamp <= ?")
-            params.append(to_ts)
-
-        models = request.query.getall("model", None)
-        if models:
-            expanded_models = _expand_model_filter_lower(models, mapping)
-            if expanded_models:
-                placeholders = ",".join("?" for _ in expanded_models)
-                where_parts.append(f"LOWER(model) IN ({placeholders})")
-                params.extend(expanded_models)
-
-        call_types = request.query.getall("call_type", None)
-        if call_types:
-            placeholders = ",".join("?" * len(call_types))
-            where_parts.append(f"call_type IN ({placeholders})")
-            params.extend(call_types)
-
-        errors_only = request.query.get("errors_only")
-        if errors_only and errors_only.lower() in ("1", "true", "yes"):
-            where_parts.append("((error IS NOT NULL AND error != '') OR (status_code IS NOT NULL AND (status_code < 200 OR status_code >= 300)))")
+        common_parts, common_params = _build_common_filters(request, mapping, has_route)
+        where_parts.extend(common_parts)
+        params.extend(common_params)
 
         where_clause = " AND ".join(where_parts) if where_parts else "1=1"
         limit = int(request.query.get("limit", 500000))
-
-        # Check table columns
-        col_info = conn.execute("PRAGMA table_info(api_calls)").fetchall()
-        avail_cols = {c[1] for c in col_info}
-        has_route = "route_name" in avail_cols
 
         cols = [
             "id", "timestamp", "model", "endpoint",
@@ -877,42 +911,16 @@ async def handle_query_bulk(request: web.Request) -> web.Response:
 
             matrix.append(r_list)
 
-        now_ts = datetime.now().timestamp()
-        if _metadata_cache["models"] is None or (now_ts - _metadata_cache["last_fetched"] > 30.0):
-            try:
-                models_avail = conn.execute(
-                    "SELECT DISTINCT model FROM api_calls WHERE model IS NOT NULL AND (COALESCE(calls_count, 1) > 0 OR COALESCE(input_tokens, 0) > 0 OR COALESCE(output_tokens, 0) > 0) ORDER BY model"
-                ).fetchall()
-                mapped_models = set()
-                for r in models_avail:
-                    if r["model"]:
-                        target = mapping.get(r["model"].lower().strip())
-                        if isinstance(target, dict):
-                            for v in target.values():
-                                if v:
-                                    mapped_models.add(v)
-                        elif isinstance(target, str):
-                            mapped_models.add(target)
-                        elif isinstance(target, list):
-                            for v in target:
-                                if v:
-                                    mapped_models.add(v)
-                        else:
-                            mapped_models.add(r["model"])
-                _metadata_cache["models"] = sorted([m for m in mapped_models if m])
-                types_avail = conn.execute("SELECT DISTINCT call_type FROM api_calls WHERE call_type IS NOT NULL ORDER BY call_type").fetchall()
-                _metadata_cache["types"] = [r["call_type"] for r in types_avail if r["call_type"]]
-                _metadata_cache["last_fetched"] = now_ts
-            except Exception:
-                pass
+        avail_models, avail_types, avail_routes = _get_available_metadata(conn, mapping, has_route)
 
         result_payload = {
             "columns": cols,
             "rows": matrix,
             "count": len(matrix),
             "db_fingerprint": snapshot_fp,
-            "available_models": _metadata_cache["models"] or [],
-            "available_types": _metadata_cache["types"] or []
+            "available_models": avail_models,
+            "available_types": avail_types,
+            "available_routes": avail_routes
         }
 
         json_bytes = json_dumps_bytes(result_payload)

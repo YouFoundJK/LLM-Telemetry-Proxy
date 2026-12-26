@@ -163,34 +163,38 @@ const TelemetryAPI = (() => {
     }
   }
 
+  function _buildQueryParams(filters = {}, { includeGroupBy = false, includeSince = false } = {}) {
+    const params = new URLSearchParams();
+    const appendMany = (key, val) => {
+      if (!val) return;
+      const list = Array.isArray(val) ? val : [val];
+      list.forEach(item => {
+        if (item) params.append(key, item);
+      });
+    };
+
+    appendMany('model', filters.models);
+    appendMany('call_type', filters.call_types);
+    appendMany('route', filters.routes);
+
+    if (filters.from) params.append('from', filters.from);
+    if (filters.to) params.append('to', filters.to);
+    if (includeSince) {
+      if (filters.since_id) params.append('since_id', filters.since_id.toString());
+      if (filters.since_ts) params.append('since_ts', filters.since_ts);
+    }
+    if (filters.errors_only) params.append('errors_only', '1');
+    if (includeGroupBy && filters.group_by) params.append('group_by', filters.group_by);
+    if (filters.limit) params.append('limit', filters.limit.toString());
+
+    return params;
+  }
+
   /**
    * GET /api/query — retrieves telemetry logs and summaries based on filters.
    */
   async function query(filters = {}, options = {}) {
-    const params = new URLSearchParams();
-    
-    // Add models (support array or single value)
-    if (filters.models) {
-      const models = Array.isArray(filters.models) ? filters.models : [filters.models];
-      models.forEach(m => {
-        if (m) params.append('model', m);
-      });
-    }
-
-    // Add call types
-    if (filters.call_types) {
-      const types = Array.isArray(filters.call_types) ? filters.call_types : [filters.call_types];
-      types.forEach(t => {
-        if (t) params.append('call_type', t);
-      });
-    }
-
-    if (filters.from) params.append('from', filters.from);
-    if (filters.to) params.append('to', filters.to);
-    if (filters.errors_only) params.append('errors_only', '1');
-    if (filters.group_by) params.append('group_by', filters.group_by);
-    if (filters.limit) params.append('limit', filters.limit.toString());
-
+    const params = _buildQueryParams(filters, { includeGroupBy: true });
     const url = `${BASE_URL}/api/query?${params.toString()}`;
     const fetchOptions = {};
     if (options.signal) {
@@ -204,29 +208,7 @@ const TelemetryAPI = (() => {
    * GET /api/query/bulk — retrieves high-throughput telemetry logs in columnar matrix format.
    */
   async function queryBulk(filters = {}, options = {}) {
-    const params = new URLSearchParams();
-    
-    if (filters.models) {
-      const models = Array.isArray(filters.models) ? filters.models : [filters.models];
-      models.forEach(m => {
-        if (m) params.append('model', m);
-      });
-    }
-
-    if (filters.call_types) {
-      const types = Array.isArray(filters.call_types) ? filters.call_types : [filters.call_types];
-      types.forEach(t => {
-        if (t) params.append('call_type', t);
-      });
-    }
-
-    if (filters.from) params.append('from', filters.from);
-    if (filters.to) params.append('to', filters.to);
-    if (filters.since_id) params.append('since_id', filters.since_id.toString());
-    if (filters.since_ts) params.append('since_ts', filters.since_ts);
-    if (filters.errors_only) params.append('errors_only', '1');
-    if (filters.limit) params.append('limit', filters.limit.toString());
-
+    const params = _buildQueryParams(filters, { includeSince: true });
     const url = `${BASE_URL}/api/query/bulk?${params.toString()}`;
     const fetchOptions = {
       headers: {
@@ -261,7 +243,8 @@ const TelemetryAPI = (() => {
       count: data.count || calls.length,
       db_fingerprint: data.db_fingerprint,
       available_models: data.available_models || [],
-      available_types: data.available_types || []
+      available_types: data.available_types || [],
+      available_routes: data.available_routes || []
     };
   }
 

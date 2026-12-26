@@ -47,12 +47,18 @@ const App = (() => {
     isRawLogStatusLoading: false,
     isHealthLoading: false,
     isCrossCheckLoading: false,
+    crossCheckPending: false,
     isLiveTailLoading: false,
     isServerStatusLoading: false,
     isRoutesLoading: false,
     
-    // Dropdown Instance
+    // Dropdown Instances
     modelDropdownInstance: null,
+    routeDropdownInstance: null,
+    allAvailableRoutes: [],
+    serverAvailableRoutes: [],
+    pendingSavedModels: null,
+    pendingSavedRoutes: null,
     
     // Flatpickr Instance
     datePickerInstance: null,
@@ -199,8 +205,58 @@ const App = (() => {
     }
   }
 
+  function collectAvailableRoutes(calls, serverAvailableRoutes, routesConfig) {
+    const routes = new Set();
+    if (Array.isArray(serverAvailableRoutes)) {
+      serverAvailableRoutes.forEach(r => {
+        if (r) routes.add(String(r));
+      });
+    }
+    if (Array.isArray(calls)) {
+      calls.forEach(c => {
+        if (c && c.route_name) routes.add(String(c.route_name));
+      });
+    }
+    if (routesConfig) {
+      if (Array.isArray(routesConfig.routes)) {
+        routesConfig.routes.forEach(r => {
+          if (r && r.name) routes.add(String(r.name));
+        });
+      }
+      if (routesConfig.default_route && routesConfig.default_route.name) {
+        routes.add(String(routesConfig.default_route.name));
+      }
+    }
+    return [...routes].sort((a, b) => a.localeCompare(b));
+  }
+
+  function syncRouteDropdown(calls, savedSelectedRoutes = null) {
+    const merged = collectAvailableRoutes(calls, State.serverAvailableRoutes, State.routesConfig);
+    State.allAvailableRoutes = merged;
+    if (!State.routeDropdownInstance) {
+      const initial = savedSelectedRoutes !== null ? savedSelectedRoutes : State.pendingSavedRoutes;
+      State.pendingSavedRoutes = null;
+      State.routeDropdownInstance = UI.setupRouteDropdown(merged, () => {
+        saveFiltersToLocalStorage();
+        renderTelemetry(State.currentData);
+        loadCrossCheck();
+      }, initial);
+    } else if (State.routeDropdownInstance.updateRoutes) {
+      State.routeDropdownInstance.updateRoutes(merged);
+    }
+  }
+
+  function mergeServerAvailableRoutes(routes) {
+    if (!Array.isArray(routes) || routes.length === 0) return;
+    State.serverAvailableRoutes = [...new Set([...(State.serverAvailableRoutes || []), ...routes.filter(Boolean)])];
+    if (State.routeDropdownInstance) {
+      syncRouteDropdown(State.currentData ? State.currentData.calls : []);
+    }
+  }
+
   function saveFiltersToLocalStorage() {
     const selectedModels = State.modelDropdownInstance ? State.modelDropdownInstance.getSelectedModels() : [];
+    const selectedRoutes = State.routeDropdownInstance ? State.routeDropdownInstance.getActiveFilterRoutes() : [];
     const dateRange = getSelectedDateRange();
     
     const activeRangeBtn = document.querySelector('[data-range].active');
@@ -209,6 +265,7 @@ const App = (() => {
     const filters = {
       activeTab: State.activeTab,
       selectedModels: selectedModels,
+      selectedRoutes: selectedRoutes,
       fromDate: dateRange.from,
       toDate: dateRange.to,
       quickRange: quickRange,
@@ -531,6 +588,17 @@ const App = (() => {
       return c;
     });
 
+    if (!State.modelDropdownInstance && Array.isArray(State.allAvailableModels) && State.allAvailableModels.length > 0) {
+      const initialModels = State.pendingSavedModels;
+      State.pendingSavedModels = null;
+      State.modelDropdownInstance = UI.setupCustomDropdown(State.allAvailableModels, () => {
+        saveFiltersToLocalStorage();
+        renderTelemetry(State.currentData);
+      }, initialModels);
+    }
+    syncRouteDropdown(filteredCalls);
+    const selectedRoutes = State.routeDropdownInstance ? State.routeDropdownInstance.getActiveFilterRoutes() : [];
+
     if (minTime) {
       filteredCalls = filteredCalls.filter(c => {
         const t = new Date(c.timestamp).getTime();
@@ -545,6 +613,9 @@ const App = (() => {
     }
     if (selectedModels.length > 0) {
       filteredCalls = filteredCalls.filter(c => c.model && selectedModels.includes(c.model));
+    }
+    if (selectedRoutes.length > 0) {
+      filteredCalls = filteredCalls.filter(c => c.route_name && selectedRoutes.includes(c.route_name));
     }
     if (State.currentErrorsFilter) {
       filteredCalls = filteredCalls.filter(c => Boolean(c.error || (c.status_code && (c.status_code < 200 || c.status_code >= 300))));
@@ -564,7 +635,7 @@ const App = (() => {
     enrichCallsWithCosts(filteredCalls);
     State.currentFilteredCalls = filteredCalls;
 
-    const isUserFiltered = selectedModels.length > 0;
+    const isUserFiltered = selectedModels.length > 0 || selectedRoutes.length > 0;
     TelemetryCharts.renderAll(filteredCalls, State.tokenMetricType, timeRange, isUserFiltered);
 
     UI.renderCostSummary(filteredCalls, State.modelCosts);
@@ -574,6 +645,8 @@ const App = (() => {
     const hourData = UI.renderPerformanceAnalyzer(filteredCalls);
     if (hourData) {
       TelemetryCharts.renderAnalyzerCharts(hourData, filteredCalls, timeRange, isUserFiltered);
+    } else if (TelemetryCharts.clearAnalyzerCharts) {
+      TelemetryCharts.clearAnalyzerCharts();
     }
 
     const modelStatsData = {
@@ -615,7 +688,7 @@ const App = (() => {
     if (crossCheck) crossCheck.innerHTML = spinner;
 
     const callsBody = document.querySelector('#callsTable tbody');
-    if (callsBody) callsBody.innerHTML = '<tr><td colspan="11" class="loading" style="text-align:center;">Retrieving telemetry data...</td></tr>';
+    if (callsBody) callsBody.innerHTML = '<tr><td colspan="12" class="loading" style="text-align:center;">Retrieving telemetry data...</td></tr>';
   }
 
   function showErrorState(err) {
@@ -666,8 +739,11 @@ const App = (() => {
     }
 
     const savedSelectedModels = savedFilters ? (savedFilters.selectedModels || []) : null;
+    const savedSelectedRoutes = (savedFilters && Array.isArray(savedFilters.selectedRoutes) && savedFilters.selectedRoutes.length > 0)
+      ? savedFilters.selectedRoutes
+      : null;
 
-    await performInitialLoad(savedSelectedModels);
+    await performInitialLoad(savedSelectedModels, savedSelectedRoutes);
     startIntervals();
   }
 
@@ -846,7 +922,7 @@ const App = (() => {
     }
   }
 
-  async function performInitialLoad(savedSelectedModels = []) {
+  async function performInitialLoad(savedSelectedModels = [], savedSelectedRoutes = null) {
     try {
       const bundle = await TelemetryAPI.getDashboardBundle();
       if (bundle) {
@@ -890,15 +966,19 @@ const App = (() => {
     } catch (e) {
       console.warn('Dashboard bundle load deferred:', e);
     }
+    State.pendingSavedModels = savedSelectedModels;
+    State.pendingSavedRoutes = savedSelectedRoutes;
     await refresh();
-    if (State.allAvailableModels && State.allAvailableModels.length > 0 && !State.modelDropdownInstance) {
+    if (!State.modelDropdownInstance && State.allAvailableModels && State.allAvailableModels.length > 0) {
+      const initialModels = State.pendingSavedModels;
+      State.pendingSavedModels = null;
       State.modelDropdownInstance = UI.setupCustomDropdown(State.allAvailableModels, () => {
         saveFiltersToLocalStorage();
         renderTelemetry(State.currentData);
-      }, savedSelectedModels);
-      if (Array.isArray(savedSelectedModels) && savedSelectedModels.length > 0 && State.currentData) {
-        renderTelemetry(State.currentData);
-      }
+      }, initialModels);
+    }
+    if (!State.routeDropdownInstance) {
+      syncRouteDropdown(State.currentData ? State.currentData.calls : []);
     }
     loadCrossCheck();
   }
@@ -907,21 +987,9 @@ const App = (() => {
    * Setup filter listeners (Group By, Date, Errors, Token Metrics)
    */
   function setupFilters() {
-    // Ensure Model Selection dropdown toggle is active immediately
-    const modelTrigger = document.getElementById('modelSelectTrigger');
-    const modelWrapper = document.getElementById('modelSelectWrapper');
-    if (modelTrigger && modelWrapper && !modelTrigger._hasDropdownToggle) {
-      modelTrigger._hasDropdownToggle = true;
-      modelTrigger.addEventListener('click', (e) => {
-        e.stopPropagation();
-        modelWrapper.classList.toggle('open');
-      });
-      document.addEventListener('click', (e) => {
-        if (!modelWrapper.contains(e.target)) {
-          modelWrapper.classList.remove('open');
-        }
-      });
-    }
+    // Ensure Model & Route dropdown toggles are active immediately
+    UI.bindDropdownToggle('modelSelectWrapper', 'modelSelectTrigger');
+    UI.bindDropdownToggle('routeSelectWrapper', 'routeSelectTrigger');
 
     // Initialize Flatpickr range picker
     State.datePickerInstance = flatpickr("#dateRangePicker", {
@@ -1003,7 +1071,8 @@ const App = (() => {
           const maxTime = dateRange.to ? new Date(dateRange.to).getTime() : new Date().getTime();
           const timeRange = { minTime, maxTime };
           const selectedModels = State.modelDropdownInstance ? State.modelDropdownInstance.getSelectedModels() : [];
-          const isUserFiltered = selectedModels.length > 0;
+          const selectedRoutes = State.routeDropdownInstance ? State.routeDropdownInstance.getActiveFilterRoutes() : [];
+          const isUserFiltered = selectedModels.length > 0 || selectedRoutes.length > 0;
           TelemetryCharts.renderTokenChart(State.currentFilteredCalls, State.tokenMetricType, timeRange, isUserFiltered);
         }
       });
@@ -1365,6 +1434,7 @@ const App = (() => {
       if (typeof TelemetryStore === 'undefined') {
         // Direct query if IndexedDB is unavailable
         const data = await TelemetryAPI.query({ from: fromVal, to: toVal, limit: 50000 }, { signal });
+        mergeServerAvailableRoutes(data.available_routes);
         State.currentData = data;
         renderTelemetry(data);
         return;
@@ -1396,12 +1466,14 @@ const App = (() => {
           if (data.available_types && data.available_types.length > 0) {
             State.allAvailableTypes = data.available_types;
           }
+          mergeServerAvailableRoutes(data.available_routes);
         } catch (bulkErr) {
           console.warn('[TelemetryStore] Bulk query failed, trying standard query fallback:', bulkErr);
           const fallbackData = await TelemetryAPI.query({ from: fromVal, to: toVal, limit: 10000 }, { signal });
           if (fallbackData.calls && fallbackData.calls.length > 0) {
             await TelemetryStore.putBatch(fallbackData.calls);
           }
+          mergeServerAvailableRoutes(fallbackData.available_routes);
         }
       } else {
         // 1. Delta Tail Sync: Always fetch newly logged calls since watermarks.maxId
@@ -1426,6 +1498,7 @@ const App = (() => {
             if (tailData.available_types && tailData.available_types.length > 0) {
               State.allAvailableTypes = tailData.available_types;
             }
+            mergeServerAvailableRoutes(tailData.available_routes);
           } catch (e) {
             if (e.name === 'AbortError') throw e;
             console.warn('[TelemetryStore] Delta tail sync deferred:', e);
@@ -1450,6 +1523,7 @@ const App = (() => {
             if (histData.db_fingerprint) {
               await TelemetryStore.setMeta('db_fingerprint', histData.db_fingerprint);
             }
+            mergeServerAvailableRoutes(histData.available_routes);
           } catch (e) {
             if (e.name === 'AbortError') throw e;
             console.warn('[TelemetryStore] Historical gap sync deferred:', e);
@@ -1463,7 +1537,8 @@ const App = (() => {
       const finalDataResponse = {
         calls: finalCalls,
         available_models: State.allAvailableModels || [],
-        available_types: State.allAvailableTypes || []
+        available_types: State.allAvailableTypes || [],
+        available_routes: State.allAvailableRoutes || []
       };
 
       State.currentData = finalDataResponse;
@@ -1484,7 +1559,8 @@ const App = (() => {
             const recoveryPayload = {
               calls: fallbackCached,
               available_models: State.allAvailableModels || [],
-              available_types: State.allAvailableTypes || []
+              available_types: State.allAvailableTypes || [],
+              available_routes: State.allAvailableRoutes || []
             };
             State.currentData = recoveryPayload;
             renderTelemetry(recoveryPayload);
@@ -1551,6 +1627,7 @@ const App = (() => {
           if (tailData.available_types && tailData.available_types.length > 0) {
             State.allAvailableTypes = tailData.available_types;
           }
+          mergeServerAvailableRoutes(tailData.available_routes);
           const dateRange = getSelectedDateRange();
           const fromVal = dateRange.from ? new Date(dateRange.from).toISOString() : '';
           const toVal = dateRange.to ? new Date(dateRange.to).toISOString() : '';
@@ -1558,7 +1635,8 @@ const App = (() => {
           const updatedPayload = {
             calls: updatedCalls,
             available_models: State.allAvailableModels || [],
-            available_types: State.allAvailableTypes || []
+            available_types: State.allAvailableTypes || [],
+            available_routes: State.allAvailableRoutes || []
           };
           State.currentData = updatedPayload;
           renderTelemetry(updatedPayload);
@@ -1632,7 +1710,10 @@ const App = (() => {
    */
   async function loadCrossCheck() {
     if (document.hidden) return;
-    if (State.isCrossCheckLoading) return;
+    if (State.isCrossCheckLoading) {
+      State.crossCheckPending = true;
+      return;
+    }
     if (TelemetryAPI.isRateLimited && TelemetryAPI.isRateLimited()) return;
 
     State.isCrossCheckLoading = true;
@@ -1641,11 +1722,13 @@ const App = (() => {
       const fromVal = dateRange.from ? new Date(dateRange.from).toISOString() : '';
       const toVal = dateRange.to ? new Date(dateRange.to).toISOString() : '';
       const selectedModels = State.modelDropdownInstance ? State.modelDropdownInstance.getSelectedModels() : [];
+      const selectedRoutes = State.routeDropdownInstance ? State.routeDropdownInstance.getActiveFilterRoutes() : [];
       
       const filters = {
         from: fromVal,
         to: toVal,
         models: selectedModels,
+        routes: selectedRoutes,
         errors_only: State.currentErrorsFilter,
         limit: 1
       };
@@ -1660,6 +1743,10 @@ const App = (() => {
       }
     } finally {
       State.isCrossCheckLoading = false;
+      if (State.crossCheckPending) {
+        State.crossCheckPending = false;
+        loadCrossCheck();
+      }
     }
   }
 
@@ -1937,6 +2024,9 @@ const App = (() => {
       // 1. Process Routes first if present in bundle to establish configured default upstream
       if (bundle && bundle.routes) {
         State.routesConfig = bundle.routes;
+        if (State.routeDropdownInstance) {
+          syncRouteDropdown(State.currentData ? State.currentData.calls : []);
+        }
       }
 
       // 2. Process Proxy Status
@@ -2116,6 +2206,9 @@ const App = (() => {
       const config = await TelemetryAPI.getProxyRoutes();
       if (config && typeof config === 'object') {
         State.routesConfig = config;
+        if (State.routeDropdownInstance) {
+          syncRouteDropdown(State.currentData ? State.currentData.calls : []);
+        }
         renderRoutesUI();
       }
     } catch (e) {
@@ -2772,6 +2865,9 @@ const App = (() => {
       const res = await TelemetryAPI.saveProxyRoutes(State.routesConfig);
       if (res.success) {
         State.routesConfig = res.config || State.routesConfig;
+        if (State.routeDropdownInstance) {
+          syncRouteDropdown(State.currentData ? State.currentData.calls : []);
+        }
         State.userEditingConfig = false;
         if (State.runningProxyConfig) {
           State.runningProxyConfig.upstream = defUpstream;

@@ -225,25 +225,31 @@ body {
 .custom-select-wrapper {
   position: relative;
   min-width: 180px;
+  max-width: 220px;
 }
 
 .custom-select-trigger {
+  position: relative;
   background: var(--bg-darker);
   color: var(--text-main);
   border: 1px solid var(--border);
   border-radius: 6px;
-  padding: 8px 12px;
+  padding: 8px 26px 8px 12px;
   font-size: 13px;
   cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   user-select: none;
 }
 
 .custom-select-trigger:after {
   content: '▼';
+  position: absolute;
+  right: 10px;
+  top: 50%;
+  transform: translateY(-50%);
   font-size: 9px;
   color: var(--text-dim);
   transition: transform 0.2s;
@@ -254,7 +260,7 @@ body {
 }
 
 .custom-select-wrapper.open .custom-select-trigger:after {
-  transform: rotate(180deg);
+  transform: translateY(-50%) rotate(180deg);
 }
 
 .custom-select-trigger:hover, 
@@ -1458,6 +1464,7 @@ td.num {
   #dateRangePicker, 
   .custom-select-wrapper {
     width: 100% !important;
+    max-width: none;
   }
 
   .btn-group {
